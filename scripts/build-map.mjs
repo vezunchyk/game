@@ -74,8 +74,6 @@ const cfg = JSON.parse(fs.readFileSync(kindsFile, "utf8"));
 const folderById = new Map((raw.tileFolders || []).map((f) => [f.id, f]));
 const errors = [], warnings = [];
 
-// --- Правила малювання (map-src/render-rules.json): яка група малювання в кожного шару ---
-const rules = JSON.parse(fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../map-src/render-rules.json"), "utf8"));
 const AXIS_NAME = ["невідомо", "L", "R"];
 
 // --- 1. Тайли, які реально використані на карті -----------------------------
@@ -127,41 +125,57 @@ for (const id of usedIds) {
     frameMs: t.animFrameMs ? Number(t.animFrameMs) : 150,
     loop: t.animLoop ? 1 : 0,
     kind,
-    // Підлога-ромб (Ромби/Плита): єдине, що в межах поверху малюється під персонажем незалежно від y (див. README).
-    ground: kind === "floor" ? 1 : 0,
     shade: info.shade,
     axis,
   };
 }
 
 // --- 2. Розміщення: одразу рахуємо ТОЧНО ТАК, як редактор ---------------------
-// [tileId, x0, y0, z, sortKey, flags, gx, gy, pvx, pvy, axis, ax, sy, group]
+// [tileId, x0, y0, z, sortKey, flags, gx, gy, pvx, pvy, axis, ax, sy, group, building]
 //   ax, sy    — точка опори (ребро ромба з редактора) і ключ глибини; group — індекс у groups (поверх або дах)
 //   axis      — напрям стіни ПІСЛЯ віддзеркалення: 1 = L (знизу-ліворуч угору-праворуч), 2 = R, 0 = невідомо
 //   x0,y0     — лівий верхній кут (цілі, як Math.round у редакторі)
 //   sortKey   — p.sortY ?? p.y (редактор сортує за (z, sortKey))
-//   flags     — 1: flipX, 2: flipY, 4: isRoof, flags>>3: поверх тайла (floor)
-//   ax,ay     — ЗЕМЛЯ під об'єктом: центр нижнього краю видимої частини картинки (за нею рахується глибина;
-//               якір з редактора для цього не годиться: у дверей він посередині, у балок угорі). Балка успадковує
-//               точку від найближчих дверей/рамки/стіни під нею.
+//   flags     — 1: flipX, 2: flipY, 4: isRoof, біти 3..6: поверх тайла, 128: тег draw "under" (завжди під персонажем), 256: тег draw "over" (завжди над)
+//   building  — номер будинку (група з редактора, 1..), 0 = без групи
+//   ax,sy     — точка прив'язки (pivot з редактора; може лежати за межами картинки) — за нею рахується глибина
 //   pvx,pvy   — точка, навколо якої віддзеркалюється
 const placements = [];
 const warnedNoCollision = new Set();
-// Групи малювання: шар редактора -> { floor: N } (поверх) або { roof: true } (дах). Порядок: поверхи за зростанням, дах останнім.
-const layerRules = rules.layers || {};
-const layerById = new Map((raw.layers || []).map((l) => [l.id, l]));
-for (const l of raw.layers || []) {
-  const r = layerRules[l.name];
-  if (!r || (!r.roof && !(r.floor >= 1))) errors.push(`шар «${l.name}» не описаний у map-src/render-rules.json (layers): вкажи {"floor": N} або {"roof": true}`);
-}
-const groupKey = (r) => (r.roof ? "roof" : "floor" + r.floor);
+// Групи малювання — за ПОВЕРХОМ і ДАХОМ розміщення з редактора (p.floor / p.isRoof). Без поверху (трава, декор) — поверх 1.
+// Порядок: поверхи за зростанням, дах останнім. Шари редактора на порядок малювання не впливають.
+const floorOfPlacement = (p) => (Number.isFinite(p.floor) && p.floor >= 1 ? Math.min(15, Math.floor(p.floor)) : 1);
+const groupKey = (p) => (p.isRoof ? "roof" : "floor" + floorOfPlacement(p));
 const groupDefs = new Map(); // key -> { floor, roof }
-const ruleOfLayer = (l) => (l && layerRules[l.name]) || { floor: 1 };
-for (const l of raw.layers || []) { const r = ruleOfLayer(l); groupDefs.set(groupKey(r), r.roof ? { floor: 0, roof: 1 } : { floor: r.floor, roof: 0 }); }
+for (const p of raw.placements) groupDefs.set(groupKey(p), p.isRoof ? { floor: 0, roof: 1 } : { floor: floorOfPlacement(p), roof: 0 });
 groupDefs.set("floor1", { floor: 1, roof: 0 });
 groupDefs.set("roof", groupDefs.get("roof") || { floor: 0, roof: 1 });
 const groups = [...groupDefs.entries()].sort((a, b) => a[1].roof - b[1].roof || a[1].floor - b[1].floor);
 const groupIndex = new Map(groups.map(([k], i) => [k, i]));
+
+// --- Теги (map-src/tags.json): тег на розміщенні, на тайлі або на папці тайла (в т.ч. батьківській) -> ефект ---
+const tagsFile = JSON.parse(fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../map-src/tags.json"), "utf8"));
+const tagTable = new Map(Object.entries(tagsFile.tags || {}).map(([k, v]) => [k.trim().toLowerCase(), v]));
+const unknownTags = new Set(), conflictTiles = new Set();
+function effectsOf(tagValues) { // повертає { draw: null|"under"|"over", floor: bool }
+  const e = { draw: null, floor: false };
+  for (const v of tagValues) {
+    if (typeof v !== "string" || !v.trim()) continue;
+    const eff = tagTable.get(v.trim().toLowerCase());
+    if (!eff) { unknownTags.add(v.trim()); continue; }
+    if (eff.draw) { if (e.draw && e.draw !== eff.draw) e.conflict = true; e.draw = eff.draw; }
+    if (eff.floor) e.floor = true;
+  }
+  return e;
+}
+const tagsOfTile = new Map(); // tileId -> [теги тайла і всіх його папок]
+for (const id of usedIds) {
+  const t = raw.tiles[id]; if (!t) continue;
+  const list = [t.tag]; let fid = t.folderId;
+  for (let n = 0; fid && folderById.has(fid) && n < 50; n++) { list.push(folderById.get(fid).tag); fid = folderById.get(fid).parentId; }
+  tagsOfTile.set(id, list);
+}
+let anyFloorEffect = false;
 // Підлога поверхів 2+ (плоскі тайли: плита, паркет): гравець на цьому поверсі може стояти лише на них (+ сходи).
 // Ромб верхньої грані тайла: центр (x0 + w/2, y0 + 16.5), півширини w/2, піввисота 16.5.
 const floorMask = [];
@@ -185,10 +199,14 @@ for (const p of raw.placements) {
   const fw = t.w / t.frames;
   const ax = p.x + t.gx, ay = p.y + t.gy;
   const x0 = Math.round(ax - fw * t.px), y0 = Math.round(ay - t.h * t.py);
-  // flags: 1 flipX, 2 flipY, 4 isRoof, біти 3+ — поверх тайла (0 = не прив'язаний: земля/декор)
   const tFloor = Number.isFinite(p.floor) && p.floor >= 1 ? Math.min(15, Math.floor(p.floor)) : 0;
-  const flags = (p.flipX ? 1 : 0) | (p.flipY ? 2 : 0) | (p.isRoof ? 4 : 0) | (tFloor << 3);
-  if (tFloor >= 2 && !p.isRoof && t.kind === "floor") floorMask.push([tFloor, x0 + fw / 2, y0 + 16.5, fw / 2, 16.5]);
+  // Теги -> ефекти (див. map-src/tags.json): під гравцем / над гравцем / підлога.
+  const eff = effectsOf([...(tagsOfTile.get(p.tileId) || []), p.tag]);
+  if (eff.conflict) conflictTiles.add(`${p.tileId} «${t.name ?? ""}»`);
+  const isGround = eff.floor && !p.isRoof; // підлога поверху (тайл з позначкою «дах» — це дах)
+  if (isGround) anyFloorEffect = true;
+  const flags = (p.flipX ? 1 : 0) | (p.flipY ? 2 : 0) | (p.isRoof ? 4 : 0) | (tFloor << 3) | (eff.draw === "under" ? 128 : 0) | (eff.draw === "over" ? 256 : 0);
+  if (tFloor >= 2 && isGround) floorMask.push([tFloor, x0 + fw / 2, y0 + 16.5, fw / 2, 16.5]);
   const pvx = x0 + fw * t.px, pvy = y0 + t.h * t.py;
   let gx = x0 + t.gbx;
   const gy = y0 + t.gby;
@@ -205,15 +223,14 @@ for (const p of raw.placements) {
   } else if (t.kind === "pillar") {
     autoPolys.push({ id: `auto:${p.id ?? p.tileId}`, floor: lvl, pts: pillarPoly(gx, gy, (cc.pillar || { radius: 5 }).radius) });
   }
-  // Група малювання з ШАРУ редактора; позначка «Дах» (isRoof) теж веде в групу даху.
-  const rule = p.isRoof ? { roof: true } : ruleOfLayer(layerById.get(p.layerId));
-  const grp = groupIndex.get(groupKey(rule));
+  // Група малювання: поверх або дах розміщення (див. вище).
+  const grp = groupIndex.get(groupKey(p));
   let bIdx = 0;
   if (p.group) {
     if (!buildingByName.has(p.group)) buildingByName.set(p.group, { name: p.group, floors: {} });
     bIdx = [...buildingByName.keys()].indexOf(p.group) + 1;
     const gdef = groups[grp][1];
-    if (t.kind === "floor" && !gdef.roof && gdef.floor >= 1) (buildingByName.get(p.group).floors[gdef.floor] ||= []).push([x0 + fw / 2, y0 + 16.5, fw / 2, 16.5]);
+    if (isGround && !gdef.roof && gdef.floor >= 1) (buildingByName.get(p.group).floors[gdef.floor] ||= []).push([x0 + fw / 2, y0 + 16.5, fw / 2, 16.5]);
   }
   // Точка опори для сортування — точка на ребрі ромба клітинки з редактора (ax, ay), а не «земля за пікселями».
   // sy: за чим сортуємо за глибиною (тіні мають sortY — «трохи глибше за власника»).
@@ -221,27 +238,6 @@ for (const p of raw.placements) {
   placements.push([p.tileId, x0, y0, p.z, p.sortY != null ? p.sortY : p.y, flags, gx, gy, pvx, pvy, (p.flipX ? 1 : 0) !== (p.flipY ? 1 : 0) ? [0, 2, 1][t.axis] : t.axis, ax, sy, grp, bIdx]);
   minX = Math.min(minX, x0); minY = Math.min(minY, y0);
   maxX = Math.max(maxX, x0 + fw); maxY = Math.max(maxY, y0 + t.h);
-}
-
-// Балка висить над проходом і до землі не торкається, тож її "земля" береться від того, що під нею:
-// найближчих (по x) дверей, потім рамки дверей, потім стіни тієї ж осі.
-for (const pl of placements) {
-  if (tiles[pl[0]].kind !== "beam") continue;
-  let best = null, bestScore = Infinity;
-  for (const o of placements) {
-    const k = tiles[o[0]].kind;
-    const prio = k === "door" ? 0 : k === "door_frame" ? 1 : k === "wall" ? 2 : -1;
-    if (prio < 0 || o[10] !== pl[10] || o[7] <= pl[7]) continue; // під балкою, тієї ж осі
-    const dx = Math.abs(o[6] - pl[6]);
-    if (dx > (prio === 2 ? 64 : 24)) continue; // двері/рамка — майже під балкою; стіна — може бути збоку від проходу
-    const score = prio * 1000 + dx;
-    if (score < bestScore) { bestScore = score; best = o; }
-  }
-  if (best) {
-    // Балка висить рівно над своєю точкою на землі (та сама екранна x). На порядок малювання це не впливає: він лише за z і y.
-    pl[7] = pl[10] === 2 ? (best[7] - best[6] / 2) + pl[6] / 2 : (best[7] + best[6] / 2) - pl[6] / 2;
-  }
-  else warnings.push(`балка в (${Math.round(pl[6])}, ${Math.round(pl[7])}) без дверей/стіни під нею — глибина за її власною точкою`);
 }
 
 // Рамка дверей без власного нахилу (вузька смужка): вісь береться з найближчої балки чи дверей поруч.
@@ -323,6 +319,9 @@ const looseTransitions = transitions.filter((t) => !pairedIds.has(t.id));
 const spawns = (raw.spawns || []).map((s) => ({ x: s.x, y: s.y }));
 
 if (missingTiles.size) warnings.push(`${[...missingTiles.values()].reduce((a, b) => a + b, 0)} розміщень посилаються на тайли, яких немає у файлі карти (${[...missingTiles.keys()].join(", ")}) — вони НЕ потрапили в гру. Експорт редактора не віддав для них картинок.`);
+if (unknownTags.size) warnings.push(`теги, яких немає в map-src/tags.json (ігноруються): ${[...unknownTags].join(", ")}`);
+if (conflictTiles.size) warnings.push(`тайли з суперечливими тегами (і «під», і «над» гравцем): ${[...conflictTiles].join(", ")}`);
+if (!anyFloorEffect) warnings.push('У карті немає жодного тайла з тегом-підлогою (floor): підлоги малюватимуться як звичайні тайли, а «я в будинку» не визначатиметься. Постав тег «Підлога» на папку «Ромби».');
 if (dupPlacements) warnings.push(`${dupPlacements} розміщень — дубль того самого тайла в тій самій точці (пропущено)`);
 for (const n of warnedNoCollision) warnings.push(`тайл ${n}: не вдалося визначити форму низу — колізії не створено`);
 // --- 5. Перевірки карти ----------------------------------------------------------------------

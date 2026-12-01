@@ -15,13 +15,13 @@ function fakeCtx(log: string[]) {
   return ctx as CanvasRenderingContext2D;
 }
 
-const tile = (o: { w?: number; h?: number; ground?: boolean } = {}) =>
-  ({ w: o.w ?? 40, h: o.h ?? 84, frames: 1, frameMs: 150, loop: 0, ground: o.ground ? 1 : 0 });
+const tile = (o: { w?: number; h?: number } = {}) =>
+  ({ w: o.w ?? 40, h: o.h ?? 84, frames: 1, frameMs: 150, loop: 0 });
 /** Групи: 0 = поверх 1 (усі його шари разом), 1 = поверх 2, 2 = дах. */
 const groups = [{ floor: 1, roof: 0 }, { floor: 2, roof: 0 }, { floor: 0, roof: 1 }];
 /** Розміщення з точкою опори (ax, sy) у групі grp; b — номер будинку (1) або 0. */
-const place = (id: string, ax: number, sy: number, o: { z?: number; grp?: number; b?: number } = {}): Placement =>
-  [id, ax - 20, sy - 84, o.z ?? 10, sy, 0, ax, sy, ax, sy, 0, ax, sy, o.grp ?? 0, o.b ?? 0];
+const place = (id: string, ax: number, sy: number, o: { z?: number; grp?: number; b?: number; floor?: boolean; over?: boolean } = {}): Placement =>
+  [id, ax - 20, sy - 84, o.z ?? 10, sy, (o.floor ? 128 : 0) | (o.over ? 256 : 0), ax, sy, ax, sy, 0, ax, sy, o.grp ?? 0, o.b ?? 0];
 
 /** Будинок б1: ромб підлоги поверху 1 навколо (0, 0) і поверху 2 там само. */
 const house: BuildingInfo[] = [{ name: "б1", floors: { "1": [[0, 0, 100, 50]], "2": [[0, 0, 100, 50]] } }];
@@ -49,7 +49,7 @@ const P = (x: number, y: number, level?: number) => [{ name: "P", x, y, level }]
 
 export function run(): void {
   const tiles = {
-    gr: tile({ w: 66, h: 33, ground: true }), wall: tile(), beam: tile({ h: 60 }), trim: tile(), stairs: tile({ w: 66, h: 97 }),
+    gr: tile({ w: 66, h: 33 }), wall: tile(), beam: tile({ h: 60 }), trim: tile(), stairs: tile({ w: 66, h: 97 }),
     roof: tile({ w: 64, h: 40 }), step: tile({ w: 56, h: 40 }),
   };
 
@@ -60,7 +60,7 @@ export function run(): void {
   assert.deepEqual(frame(r1, P(0, 0)), ["P", "wall"], "рівні y — тайл над персонажем");
 
   // 2. Підлога-ромб у поверсі — першою і ніколи не перекриває персонажа, хоч би яка в неї y; решта — за z, y.
-  const r2 = make(tiles, [place("gr", 0, 50, { z: 13 }), place("wall", 0, 0, { z: 13 })]);
+  const r2 = make(tiles, [place("gr", 0, 50, { z: 13, floor: true }), place("wall", 0, 0, { z: 13 })]);
   assert.deepEqual(frame(r2, P(0, -10)), ["gr", "P", "wall"], "ромб під персонажем, стіна за y");
 
   // 3. Як у редакторі: z головніший за y між тайлами (менший z раніше), при рівному z — менша y раніше.
@@ -86,7 +86,7 @@ export function run(): void {
 
   // 7. БУДИНОК за групою: я на ромбі підлоги будинку — поверх 2 і дах гаснуть; трава і нижній поверх лишаються.
   const hp = (): Placement[] => [
-    place("gr", 0, 300, { z: 1 }),                       // трава (без групи) — не гасне
+    place("gr", 0, 300, { z: 1, floor: true }),                       // трава (без групи) — не гасне
     place("wall", 0, 0, { b: 1 }), place("trim", 0, 5, { grp: 1, b: 1, z: 21 }), place("roof", 0, 9, { grp: 2, b: 1, z: 35 }),
   ];
   const r7 = make(tiles, hp(), house);
@@ -104,6 +104,13 @@ export function run(): void {
   // 8. Персонаж сходів (level 2) малюється у групі поверху 2 — стіна поверху 1 його не накриває.
   const r8 = make(tiles, [place("wall", 0, 0)]);
   assert.deepEqual(frame(r8, P(0, -20, 2), { floor: 1, level: 2 }), ["wall", "P"], "на сходах (level 2) — над стіною поверху 1");
+
+  // 9. Тег «Балка» (над гравцем): тайл накриває персонажа, коли перекриває його, хай де стоять ноги (перед лінією теж).
+  const r9 = make(tiles, [place("beam", 0, -20, { z: 16, over: true })]);
+  assert.deepEqual(frame(r9, P(0, 0)), ["P", "beam"], "балка позаду по Y (-20 < 0), але з тегом — над гравцем, що її перекриває");
+  assert.deepEqual(frame(r9, P(300, 0)), ["beam", "P"], "не перекриває (збоку) — тег нічого не змінює");
+  const r9b = make(tiles, [place("beam", 0, -20, { z: 16 })]);
+  assert.deepEqual(frame(r9b, P(0, 0)), ["beam", "P"], "без тега балка — звичайний тайл за правилом Y");
 
   console.log("render: OK");
 }

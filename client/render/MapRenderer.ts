@@ -4,13 +4,13 @@
 //
 //   ПОВЕРХ -> Z -> Y
 //
-//   1. Групи малювання за поверхом (шари редактора -> поверх, див. map-src/render-rules.json), від нижньої до верхньої:
-//        поверх 1 -> поверх 2 -> ... -> дах. Усі шари одного поверху (підлога, середина, зовні...) — одна група.
+//   1. Групи малювання за поверхом і дахом, які задані в редакторі (поверх/дах розміщення), від нижньої до верхньої:
+//        поверх 1 -> поверх 2 -> ... -> дах. Шари редактора порядку не задають.
 //   2. Усередині групи ВСІ тайли йдуть за z, при рівному z — за y точки опори (чим нижче на екрані, тим пізніше).
-//      Єдиний виняток — підлога-ромб (ground=1): вона малюється першою у своєму поверсі, бо її ніщо не закриває
-//      і по ній ходять. Усе інше (стіни, сходи, перемички, бордюр) — за z і y, без правил «для цього виду».
+//      Теги з редактора (таблиця map-src/tags.json): «під гравцем» (напр. Підлога) малюється першою у своєму поверсі;
+//      «над гравцем» (напр. Балка) завжди накриває персонажа, коли перекриває його. Більше винятків немає. Усе інше (стіни, сходи, перемички, бордюр) — за z і y, без правил «для цього виду».
 //   3. Персонаж — у групі свого поверху. З тайлами він порівнюється лише за y ніг (z на нього не діє):
-//      малюється перед першим тайлом, який його перекриває і стоїть не вище за його ноги (sy >= y).
+//      малюється перед першим тайлом, який його перекриває і стоїть не вище за його ноги (sy >= y); тайл з тегом «над гравцем» — завжди.
 //      Рівні y: тайл над персонажем. Персонаж на сходах має level верхнього поверху.
 //
 // БУДИНОК = група з редактора (напр. «б1», поле group у розміщення). «Я в будинку» = ноги стоять на ромбі підлоги
@@ -31,12 +31,10 @@ const ROOF_KEY = 1000;
 
 interface TileInfo {
   w: number; h: number; frames: number; frameMs: number; loop: number;
-  /** 1 = підлога-ромб. */
-  ground?: number;
 }
 interface GroupInfo { floor: number; roof: number; }
 
-/** [id, x0, y0, z, key, flags(1=flipX,2=flipY), gx, gy, pvx, pvy, axis, ax, sy, група, будинок(0 = немає, інакше номер у buildings з 1)] */
+/** [id, x0, y0, z, key, flags(1=flipX, 2=flipY, 4=дах, біти 3..6=поверх, 128=тег «під гравцем», 256=тег «над гравцем»), gx, gy, pvx, pvy, axis, ax, sy, група, будинок(0 = немає, інакше номер у buildings з 1)] */
 export type Placement = [string, number, number, number, number, number, number, number, number, number, number, number, number, number, number?];
 
 export interface BuildingInfo {
@@ -67,7 +65,10 @@ interface Item {
   z: number;
   /** Точка опори: за sy сортуємо. */
   ax: number; sy: number;
+  /** Тег «під гравцем» (напр. Підлога): завжди під персонажем. */
   ground: boolean;
+  /** Тег «над гравцем» (напр. Балка): завжди над персонажем, коли перекриває його. */
+  over: boolean;
   /** Поверх тайла (ROOF_KEY = дах); разом з building визначає, коли тайл гасне. */
   floor: number;
   building: Building | null;
@@ -148,10 +149,10 @@ export class MapRenderer {
         img: imgs.get(p[0])!, x: p[1], y: p[2], w: t.w / t.frames, h: t.h,
         frames: t.frames, frameMs: t.frameMs, loop: t.loop === 1,
         flipX: (p[5] & 1) !== 0, flipY: (p[5] & 2) !== 0, pvx: p[8], pvy: p[9],
-        z: p[3], ax: p[11], sy: p[12], ground: t.ground === 1, floor, building,
+        z: p[3], ax: p[11], sy: p[12], ground: (p[5] & 128) !== 0, over: (p[5] & 256) !== 0, floor, building,
       };
       if (building) building.alpha.set(floor, 1);
-      // Дах — просто за (z, y); у поверсі підлога-ромб йде першою (її ніщо не закриває, по ній ходять).
+      // Дах — просто за (z, y); у поверсі підлога (тег «Підлога») йде першою (її ніщо не закриває, по ній ходять).
       const underGroup = g.roof || item.ground;
       (underGroup ? g.under : g.stand).push(item);
     }
@@ -201,12 +202,12 @@ export class MapRenderer {
     }
   }
 
-  /** Місце персонажа в списку: перед першим видимим тайлом, який його перекриває і має sy >= y ніг. */
+  /** Місце персонажа в списку: перед першим видимим тайлом, який його перекриває і має sy >= y ніг (або має тег «над гравцем»). */
   private slotOf(list: Item[], a: Actor): number {
     const left = a.x - ACTOR_HALF_W, right = a.x + ACTOR_HALF_W, top = a.y - ACTOR_H, bottom = a.y;
     for (let i = 0; i < list.length; i++) {
       const it = list[i]!;
-      if (it.sy < a.y) continue;
+      if (it.sy < a.y && !it.over) continue; // тег «над гравцем» ігнорує порівняння по Y
       if (it.x >= right || it.x + it.w <= left || it.y >= bottom || it.y + it.h <= top) continue;
       if (this.alphaOf(it) <= 0.01) continue;
       return i;
