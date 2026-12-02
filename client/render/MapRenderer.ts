@@ -34,8 +34,8 @@ interface TileInfo {
 }
 interface GroupInfo { floor: number; roof: number; }
 
-/** [id, x0, y0, z, key, flags(1=flipX, 2=flipY, 4=дах, біти 3..6=поверх, 128=тег «під гравцем», 256=тег «над гравцем»), gx, gy, pvx, pvy, axis, ax, sy, група, будинок(0 = немає, інакше номер у buildings з 1)] */
-export type Placement = [string, number, number, number, number, number, number, number, number, number, number, number, number, number, number?];
+/** [..., building, door(номер дверей з 1, 0 = не двері)] — [id, x0, y0, z, key, flags(1=flipX, 2=flipY, 4=дах, біти 3..6=поверх, 128=тег «під гравцем», 256=тег «над гравцем»), gx, gy, pvx, pvy, axis, ax, sy, група, будинок(0 = немає, інакше номер у buildings з 1)] */
+export type Placement = [string, number, number, number, number, number, number, number, number, number, number, number, number, number, number?, number?];
 
 export interface BuildingInfo {
   name: string;
@@ -43,12 +43,16 @@ export interface BuildingInfo {
   floors: Record<string, [number, number, number, number][]>;
 }
 
+/** Двері на карті: id (id розміщення з редактора), поверх і центр (для кнопки «двері поряд»). */
+export interface DoorInfo { id: string; floor: number; cx: number; cy: number; }
+
 export interface MapFile {
   format?: number;
   bounds: { minX: number; minY: number; maxX: number; maxY: number };
   tiles: Record<string, TileInfo>;
   groups: GroupInfo[];
   buildings?: BuildingInfo[];
+  doors?: DoorInfo[];
   placements: Placement[];
 }
 
@@ -72,6 +76,8 @@ interface Item {
   /** Поверх тайла (ROOF_KEY = дах); разом з building визначає, коли тайл гасне. */
   floor: number;
   building: Building | null;
+  /** Номер дверей (з 1), 0 — не двері. Кадр дверей визначає їхній стан (0 — закриті, 1 — відчинені), а не анімація. */
+  door: number;
 }
 
 interface Building {
@@ -103,11 +109,13 @@ export class MapRenderer {
   bounds = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
   private groups: Group[] = [];
   private buildings: Building[] = [];
+  private doors: DoorInfo[] = [];
+  private doorOpen: boolean[] = [];
   private lastFadeTime = 0;
 
   async load(): Promise<void> {
     const map = (await (await fetch("/assets/map.json", { cache: "no-store" })).json()) as MapFile;
-    if (map.format !== 7) {
+    if (map.format !== 8) {
       // Клієнт і карта з різних версій — малювати нічого, інакше вийде «каша».
       const msg = "Версії не збігаються: map.json старий (format " + map.format + "), а клієнт новий. Онови всю гру з одного архіву.";
       const d = document.createElement("div");
@@ -134,6 +142,8 @@ export class MapRenderer {
   /** Будує списки малювання з даних карти (окремо від завантаження — щоб перевіряти в тестах без браузера). */
   build(map: MapFile, imgs: Map<string, HTMLImageElement>): void {
     this.bounds = map.bounds;
+    this.doors = map.doors ?? [];
+    this.doorOpen = this.doors.map(() => false);
     this.groups = map.groups.map((g) => ({ floor: g.floor, roof: g.roof === 1, under: [], stand: [] }));
     this.buildings = (map.buildings ?? []).map((b) => ({
       name: b.name,
@@ -149,7 +159,7 @@ export class MapRenderer {
         img: imgs.get(p[0])!, x: p[1], y: p[2], w: t.w / t.frames, h: t.h,
         frames: t.frames, frameMs: t.frameMs, loop: t.loop === 1,
         flipX: (p[5] & 1) !== 0, flipY: (p[5] & 2) !== 0, pvx: p[8], pvy: p[9],
-        z: p[3], ax: p[11], sy: p[12], ground: (p[5] & 128) !== 0, over: (p[5] & 256) !== 0, floor, building,
+        z: p[3], ax: p[11], sy: p[12], ground: (p[5] & 128) !== 0, over: (p[5] & 256) !== 0, floor, building, door: p[15] ?? 0,
       };
       if (building) building.alpha.set(floor, 1);
       // Дах — просто за (z, y); у поверсі підлога (тег «Підлога») йде першою (її ніщо не закриває, по ній ходять).
@@ -158,6 +168,23 @@ export class MapRenderer {
     }
     const byZY = (a: Item, b: Item) => a.z - b.z || a.sy - b.sy;
     for (const g of this.groups) { g.under.sort(byZY); g.stand.sort(byZY); }
+  }
+
+  /** Сервер прислав список ВІДЧИНЕНИХ дверей (id): решта зачинені. */
+  setDoors(openIds: string[]): void {
+    const open = new Set(openIds);
+    this.doorOpen = this.doors.map((d) => open.has(d.id));
+  }
+
+  /** Найближчі двері на поверсі floor, до яких можна дотягнутись (відстань до центру; по вертикалі вдвічі менше — ізометрія). */
+  nearestDoor(x: number, y: number, floor: number, reach: number): { id: string; open: boolean } | null {
+    let best: { id: string; open: boolean } | null = null, bestD = reach + 1;
+    this.doors.forEach((d, i) => {
+      if (d.floor !== floor) return;
+      const dist = Math.hypot(x - d.cx, (y - d.cy) * 2);
+      if (dist <= reach && dist < bestD) { bestD = dist; best = { id: d.id, open: this.doorOpen[i] === true }; }
+    });
+    return best;
   }
 
   /** Кадр: групи по черзі; у кожному поверсі — підлога, далі тайли й персонажі. Прозорість — за будинком. */
@@ -237,7 +264,7 @@ export class MapRenderer {
     if (alpha <= 0.01) return;
     if (it.x >= v.right || it.x + it.w <= v.left || it.y >= v.bottom || it.y + it.h <= v.top) return;
     // Як у редакторі: анімація стоїть на кадрі 1, а крутиться лише з галочкою "Грати постійно".
-    const frame = it.frames > 1 && it.loop ? Math.floor(now / it.frameMs) % it.frames : 0;
+    const frame = it.door ? (this.doorOpen[it.door - 1] ? 1 : 0) : it.frames > 1 && it.loop ? Math.floor(now / it.frameMs) % it.frames : 0;
     if (alpha < 1) ctx.globalAlpha = alpha;
     if (it.flipX || it.flipY) {
       // Віддзеркалення навколо pivot (як у редакторі).

@@ -27,7 +27,15 @@ const FOOT_SAMPLES: [number, number][] = [
   [FOOT_RADIUS_X * 0.7, -FOOT_RADIUS_Y * 0.7], [-FOOT_RADIUS_X * 0.7, -FOOT_RADIUS_Y * 0.7],
 ];
 
-/** true — в цій точці на цьому поверсі стояти НЕ можна (перешкода поверху floor або вихід за межі світу). */
+/** Чи потрапляють «ноги» персонажа, що стоїть у (x, y), у багатокутник. */
+export function polyBlocksFoot(poly: Poly, x: number, y: number): boolean {
+  if (x + FOOT_RADIUS_X < poly.minX || x - FOOT_RADIUS_X > poly.maxX) return false;
+  if (y + FOOT_RADIUS_Y < poly.minY || y - FOOT_RADIUS_Y > poly.maxY) return false;
+  for (const [dx, dy] of FOOT_SAMPLES) if (pointInPoly(x + dx, y + dy, poly)) return true;
+  return false;
+}
+
+/** true — в цій точці на цьому поверсі стояти НЕ можна (перешкода поверху floor, двері в поточному стані або вихід за межі світу). */
 export function isBlocked(map: GameMap, x: number, y: number, floor = 1): boolean {
   const b = map.bounds;
   if (x < b.minX || x > b.maxX || y < b.minY || y > b.maxY) return true;
@@ -39,6 +47,10 @@ export function isBlocked(map: GameMap, x: number, y: number, floor = 1): boolea
     for (const [dx, dy] of FOOT_SAMPLES) {
       if (pointInPoly(x + dx, y + dy, poly)) return true;
     }
+  }
+  // Двері: діє багатокутник їхнього поточного стану (закриті або відчинені).
+  for (const d of map.doorsByFloor.get(floor) ?? []) {
+    if (polyBlocksFoot(d.isOpen ? d.open : d.closed, x, y)) return true;
   }
   return false;
 }

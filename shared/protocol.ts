@@ -28,7 +28,14 @@ export interface MsgInput {
   dy: number;
 }
 
-export type ClientMsg = MsgLogin | MsgInput;
+/** Відчинити (open: true) або зачинити (open: false) двері id. Сервер перевіряє поверх і відстань; клієнт нічого не вирішує. */
+export interface MsgDoor {
+  t: "door";
+  id: string;
+  open: boolean;
+}
+
+export type ClientMsg = MsgLogin | MsgInput | MsgDoor;
 
 // ---------- Сервер -> Клієнт ------------------------------------------------
 
@@ -65,4 +72,10 @@ export interface MsgSnapshot {
   players: PlayerState[];
 }
 
-export type ServerMsg = MsgWelcome | MsgError | MsgSnapshot;
+/** Список ВІДЧИНЕНИХ дверей (id). Приходить після входу і при кожній зміні; усі інші двері зачинені. */
+export interface MsgDoors {
+  t: "doors";
+  open: string[];
+}
+
+export type ServerMsg = MsgWelcome | MsgError | MsgSnapshot | MsgDoors;

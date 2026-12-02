@@ -24,6 +24,12 @@
     border-radius: 50%; border: 2px solid rgba(184,199,154,.6); background: rgba(90,100,70,.25); opacity: .35; pointer-events: none; }
   .joy-knob { position: absolute; left: 50%; top: 50%; width: 52px; height: 52px; margin: -26px 0 0 -26px;
     border-radius: 50%; background: rgba(184,199,154,.75); }
+
+  /* Кнопка дверей: лише значок, у правому нижньому куті; видна тільки поряд з дверима */
+  #door-btn { display: none; position: fixed; right: max(22px, env(safe-area-inset-right)); bottom: max(34px, env(safe-area-inset-bottom));
+    width: 68px; height: 68px; align-items: center; justify-content: center; border-radius: 50%; padding: 0;
+    border: 2px solid rgba(184,199,154,.75); background: rgba(40,48,30,.62); touch-action: none; z-index: 40; }
+  #door-btn:active { background: rgba(90,100,70,.85); }
 </style>
 </head>
 <body>
@@ -32,6 +38,8 @@
 <div id="joy-zone">
   <div class="joy-base"><div class="joy-knob"></div></div>
 </div>
+
+<button id="door-btn" type="button" aria-label="Двері"></button>
 
 <div id="login">
   <form id="login-form" autocomplete="off">

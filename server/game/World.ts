@@ -2,10 +2,11 @@
 // server/game/World.ts
 // Ігровий світ: карта + всі гравці онлайн. Єдине місце, що змінює стан гри.
 // ============================================================================
-import type { MsgSnapshot, PlayerState } from "../../shared/protocol.js";
+import { DOOR_REACH } from "../../shared/constants.js";
+import type { MsgDoors, MsgSnapshot, PlayerState } from "../../shared/protocol.js";
 import { config } from "../config.js";
-import type { GameMap } from "../map/MapLoader.js";
-import { isBlocked } from "./Collision.js";
+import type { GameMap, Poly } from "../map/MapLoader.js";
+import { isBlocked, polyBlocksFoot } from "./Collision.js";
 import { stepPlayer } from "./Movement.js";
 import { Player } from "./Player.js";
 
@@ -13,6 +14,8 @@ export class World {
   readonly players = new Map<number, Player>();
   private nextId = 1;
   tick = 0;
+  /** Викликається, коли змінився стан дверей (зберегти у файл і розіслати клієнтам). */
+  onDoorsChanged: (() => void) | null = null;
 
   constructor(public readonly map: GameMap) {}
 
@@ -49,6 +52,50 @@ export class World {
       }
     }
     return { x: cx, y: cy };
+  }
+
+  /** Список відчинених дверей для клієнтів. */
+  doorsMessage(): MsgDoors {
+    return { t: "doors", open: this.map.doors.filter((d) => d.isOpen).map((d) => d.id) };
+  }
+
+  /**
+   * Гравець хоче відчинити (open = true) або зачинити двері id. Повертає true, якщо стан змінився.
+   * Правила: той самий поверх, гравець поряд (DOOR_REACH; по вертикалі вдвічі менше — ізометрія).
+   * Зачиняються лише коли в проході нікого нема (інакше мовчки лишаються відчиненими).
+   * Відчиняються завжди; хто стоїть там, де постане відчинена стулка, того злегка відсуває до найближчого вільного місця.
+   */
+  setDoor(player: Player, id: string, open: boolean): boolean {
+    const door = this.map.doorsById.get(id);
+    if (!door || door.isOpen === open) return false;
+    if (player.floor !== door.floor || player.stair >= 0) return false;
+    if (Math.hypot(player.x - door.cx, (player.y - door.cy) * 2) > DOOR_REACH) return false;
+    if (!open) {
+      for (const p of this.players.values()) {
+        if (p.floor === door.floor && polyBlocksFoot(door.closed, p.x, p.y)) return false;
+      }
+    }
+    door.isOpen = open;
+    if (open) this.nudgeOut(door.floor, door.open);
+    this.onDoorsChanged?.();
+    return true;
+  }
+
+  /** Відсуває гравців, що опинились усередині багатокутника, до найближчої вільної точки (до ~40 px). */
+  private nudgeOut(floor: number, poly: Poly): void {
+    for (const p of this.players.values()) {
+      if (p.floor !== floor || !polyBlocksFoot(poly, p.x, p.y)) continue;
+      let moved = false;
+      for (let r = 2; r <= 40 && !moved; r += 2) {
+        for (let a = 0; a < 24 && !moved; a++) {
+          const nx = p.x + Math.cos((a / 24) * Math.PI * 2) * r;
+          const ny = p.y + Math.sin((a / 24) * Math.PI * 2) * r * 0.5; // ізометрія: по y вдвічі коротше
+          if (isBlocked(this.map, nx, ny, floor)) continue;
+          p.x = nx; p.y = ny; p.goodX = nx; p.goodY = ny; p.goodFloor = floor;
+          moved = true;
+        }
+      }
+    }
   }
 
   /** Один ігровий тік: рухаємо всіх гравців. Викликається з GameLoop. */

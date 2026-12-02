@@ -44,6 +44,19 @@ export interface Stair {
 /** Ромб підлоги поверху 2+: гравець на цьому поверсі стоїть лише всередині ромбів (див. isBlocked). */
 export interface FloorTile { floor: number; cx: number; cy: number; hw: number; hh: number; }
 
+/** Двері: два багатокутники колізії (закриті/відчинені), стан спільний для всіх гравців. */
+export interface Door {
+  /** Стабільний id (id розміщення з редактора): за ним зберігається стан між перезапусками. */
+  id: string;
+  floor: number;
+  /** Центр дверей — від нього міряється відстань «гравець поряд». */
+  cx: number;
+  cy: number;
+  closed: Poly;
+  open: Poly;
+  isOpen: boolean;
+}
+
 export interface Bounds {
   minX: number;
   minY: number;
@@ -62,6 +75,10 @@ export interface GameMap {
   floorMask: FloorTile[];
   /** Точки спавну, задані в редакторі. Якщо порожньо — сервер шукає вільне місце сам. */
   spawns: { x: number; y: number }[];
+  doors: Door[];
+  doorsById: Map<string, Door>;
+  /** Двері, розкладені по поверхах (колізія дверей діє лише на своєму поверсі). */
+  doorsByFloor: Map<number, Door[]>;
 }
 
 function toPoly(c: { pts: [number, number][] }, floor: number): Poly {
@@ -97,5 +114,17 @@ export function loadMap(file: string): GameMap {
   const floorMask: FloorTile[] = (raw.floorMask ?? []).map(
     ([floor, cx, cy, hw, hh]: [number, number, number, number, number]) => ({ floor, cx, cy, hw, hh }),
   );
-  return { name: raw.name, bounds: raw.bounds, collisions, byFloor, transitions, stairs, floorMask, spawns: raw.spawns };
+  const doors: Door[] = (raw.doors ?? []).map(
+    (d: { id: string; floor: number; cx: number; cy: number; closed: [number, number][]; open: [number, number][] }) => ({
+      id: d.id, floor: d.floor, cx: d.cx, cy: d.cy,
+      closed: toPoly({ pts: d.closed }, d.floor), open: toPoly({ pts: d.open }, d.floor), isOpen: false,
+    }),
+  );
+  const doorsById = new Map<string, Door>(doors.map((d) => [d.id, d]));
+  const doorsByFloor = new Map<number, Door[]>();
+  for (const d of doors) {
+    if (!doorsByFloor.has(d.floor)) doorsByFloor.set(d.floor, []);
+    doorsByFloor.get(d.floor)!.push(d);
+  }
+  return { name: raw.name, bounds: raw.bounds, collisions, byFloor, transitions, stairs, floorMask, spawns: raw.spawns, doors, doorsById, doorsByFloor };
 }

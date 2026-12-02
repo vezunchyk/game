@@ -2,3 +2,4 @@ node_modules
 dist
 public/game.js
 .deployed-rev
+data/runtime/

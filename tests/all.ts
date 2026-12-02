@@ -1,10 +1,12 @@
 import { run as movement } from "./movement.test.js";
 import { run as kinds } from "./kinds.test.js";
 import { run as render } from "./render.test.js";
+import { run as doors } from "./doors.test.js";
 import { run as integration } from "./integration.test.js";
 movement();
 kinds();
 render();
+doors();
 await integration();
 console.log("ВСІ ТЕСТИ ПРОЙДЕНО");
 process.exit(0);

@@ -15,6 +15,9 @@ export const config = {
   /** Карта для сервера (колізії, межі, спавни). Створюється `npm run build-map`. */
   serverMapPath: path.resolve("data/server-map.json"),
 
+  /** Стан дверей (які відчинені) — зберігається між перезапусками. Лежить поза git, щоб оновлення гри його не затирало. */
+  doorsStatePath: process.env.DOORS_STATE_PATH ?? path.resolve("data/runtime/doors.json"),
+
   /** Supabase. Якщо не задано — гравці живуть у пам'яті (зникають після рестарту). */
   supabaseUrl: process.env.SUPABASE_URL ?? "",
   supabaseKey: process.env.SUPABASE_SERVICE_KEY ?? "",

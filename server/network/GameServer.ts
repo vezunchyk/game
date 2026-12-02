@@ -112,6 +112,12 @@ export class GameServer {
       client.player.inputAt = Date.now();
       return;
     }
+    if (msg.t === "door") {
+      if (!client.player) return;
+      if (typeof msg.id !== "string" || msg.id.length > 64 || typeof msg.open !== "boolean") return this.fail(client, "bad_message");
+      this.world.setDoor(client.player, msg.id, msg.open); // змінився стан -> World викличе onDoorsChanged -> розсилка
+      return;
+    }
     this.fail(client, "bad_message");
   }
 
@@ -133,6 +139,7 @@ export class GameServer {
       if (client.ws.readyState !== WebSocket.OPEN) return; // встиг відключитись
       client.player = this.world.addPlayer(auth.record.nick, auth.record.x, auth.record.y);
       this.send(client, { t: "welcome", id: client.player.id, token: auth.token, tickRate: TICK_RATE });
+      this.send(client, this.world.doorsMessage()); // які двері відчинені прямо зараз
       console.log(`[join] ${client.player.nick} (id ${client.player.id})`);
     } catch (e) {
       console.error("[login]", e);
@@ -146,6 +153,14 @@ export class GameServer {
   broadcastSnapshot(): void {
     if (this.clients.size === 0) return;
     const payload = JSON.stringify(this.world.snapshot());
+    for (const c of this.clients) {
+      if (c.player && c.ws.readyState === WebSocket.OPEN) c.ws.send(payload);
+    }
+  }
+
+  /** Шле всім залогіненим поточний список відчинених дверей. */
+  broadcastDoors(): void {
+    const payload = JSON.stringify(this.world.doorsMessage());
     for (const c of this.clients) {
       if (c.player && c.ws.readyState === WebSocket.OPEN) c.ws.send(payload);
     }
