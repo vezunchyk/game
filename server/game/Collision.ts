@@ -4,7 +4,7 @@
 // "Ноги" персонажа — маленький еліпс (в ізометрії коло виглядає еліпсом).
 // ============================================================================
 import { FOOT_RADIUS_X, FOOT_RADIUS_Y } from "../../shared/constants.js";
-import type { GameMap, Poly } from "../map/MapLoader.js";
+import type { Door, GameMap, Poly } from "../map/MapLoader.js";
 
 /** Чи лежить точка всередині багатокутника (алгоритм променя). */
 export function pointInPoly(px: number, py: number, poly: Poly): boolean {
@@ -35,8 +35,17 @@ export function polyBlocksFoot(poly: Poly, x: number, y: number): boolean {
   return false;
 }
 
-/** true — в цій точці на цьому поверсі стояти НЕ можна (перешкода поверху floor, двері в поточному стані або вихід за межі світу). */
-export function isBlocked(map: GameMap, x: number, y: number, floor = 1): boolean {
+/** Чи потрапляють «ноги» у будь-який із багатокутників. */
+export function polysBlockFoot(polys: Poly[], x: number, y: number): boolean {
+  for (const poly of polys) if (polyBlocksFoot(poly, x, y)) return true;
+  return false;
+}
+
+/**
+ * true — в цій точці на цьому поверсі стояти НЕ можна (перешкода поверху floor, двері в поточному стані або вихід за межі світу).
+ * ignoreDoor — двері, колізію яких не рахуємо (коли шукаємо шлях НАЗОВНІ з-під самої стулки).
+ */
+export function isBlocked(map: GameMap, x: number, y: number, floor = 1, ignoreDoor?: Door): boolean {
   const b = map.bounds;
   if (x < b.minX || x > b.maxX || y < b.minY || y > b.maxY) return true;
   if (floor >= 2 && !onFloorMask(map, floor, x, y)) return true;
@@ -50,7 +59,8 @@ export function isBlocked(map: GameMap, x: number, y: number, floor = 1): boolea
   }
   // Двері: діє багатокутник їхнього поточного стану (закриті або відчинені).
   for (const d of map.doorsByFloor.get(floor) ?? []) {
-    if (polyBlocksFoot(d.isOpen ? d.open : d.closed, x, y)) return true;
+    if (d === ignoreDoor) continue;
+    if (polysBlockFoot(d.isOpen ? d.open : d.closed, x, y)) return true;
   }
   return false;
 }
@@ -71,4 +81,14 @@ export function onFloorMask(map: GameMap, floor: number, x: number, y: number): 
     if (Math.abs(x - t.cx) / (t.hw + MASK_PAD_X) + Math.abs(y - t.cy) / (t.hh + MASK_PAD_Y) <= 1) return true;
   }
   return !any;
+}
+
+/** Чи вільна пряма між двома точками (перевірка кожні ~1.5 px); ignoreDoor — стулка, з-під якої виходимо. */
+export function segmentFree(map: GameMap, x0: number, y0: number, x1: number, y1: number, floor: number, ignoreDoor?: Door): boolean {
+  const n = Math.ceil(Math.hypot(x1 - x0, y1 - y0) / 1.5);
+  for (let i = 1; i < n; i++) {
+    const t = i / n;
+    if (isBlocked(map, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, floor, ignoreDoor)) return false;
+  }
+  return true;
 }

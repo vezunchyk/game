@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { decodePng, axisFromPicture, groundPoint, bottomHalfAxes } from "./lib/png.mjs";
 import { wallBands, pillarPoly } from "./lib/autocollide.mjs";
 import { classifyTile } from "./lib/folder-kinds.mjs";
-import { frameWorldPolys, doorCenter } from "./lib/doors.mjs";
+import { frameWorldPolys, doorCenter, shapeToPts } from "./lib/doors.mjs";
 
 const src = process.argv[2];
 if (!src) {
@@ -245,23 +245,23 @@ for (const p of raw.placements) {
     if (!fr || fr.length < 2) warnings.push(`двері ${label}: потрібен тайл з кадрами з редактора (закриті/відчинені); гра ці двері пропускає`);
     else if (!p.id) warnings.push(`двері ${label}: у розміщення нема id — стан дверей не вдасться зберегти; пропущено`);
     else {
-      const polyOf = (i) => {
-        const polys = frameWorldPolys(fr[i], t.h, ax, ay, !!p.flipX, !!p.flipY, { x: t.px, y: t.py });
-        if (polys.length > 1) warnings.push(`двері ${label}: у кадрі ${i + 1} кілька багатокутників колізії — взято перший`);
-        return polys[0] ?? null;
-      };
-      const closed = polyOf(t.df[0]);
-      const open = polyOf(t.df[1]);
+      // Усі суцільні форми кадру (poly/rect/circle) -> багатокутники рівно так, як намальовано в редакторі.
+      const polysOf = (i) => frameWorldPolys(fr[i], t.h, ax, ay, !!p.flipX, !!p.flipY, { x: t.px, y: t.py });
+      const closedPolys = polysOf(t.df[0]), openPolys = polysOf(t.df[1]);
+      const closed = closedPolys.length ? closedPolys : null;
+      const open = openPolys.length ? openPolys : null;
       if (!closed) warnings.push(`двері ${label}: у кадрі «закриті» немає колізії — двері пропущено`);
       else {
         if (!open) warnings.push(`двері ${label}: у кадрі «відчинені» немає колізії — відчинені двері вільно прохідні`);
-        // Звірка з frameCollisions редактора (готові світові координати) — ловить розбіжність формул.
+        // Звірка з frameCollisions редактора (готові світові координати) — ловить розбіжність формул. 
         for (const fc of raw.frameCollisions || []) {
           if (fc.placementId !== p.id || p.flipX || p.flipY) continue;
-          const mine = fc.frame === t.df[0] ? closed : fc.frame === t.df[1] ? open : null;
-          const theirs = (fc.pts || []).map((q) => [q.x, q.y]);
-          if (mine && (mine.length !== theirs.length || mine.some((q, k) => Math.hypot(q[0] - theirs[k][0], q[1] - theirs[k][1]) > 1.5)))
-            warnings.push(`двері ${label}: колізія кадру ${fc.frame + 1} не збігається з frameCollisions редактора`);
+          const src = fc.frame === t.df[0] ? closedPolys : fc.frame === t.df[1] ? openPolys : null;
+          if (!src) continue;
+          const theirs = shapeToPts(fc);
+          if (!theirs) continue;
+          const same = src.some((m) => m.length === theirs.length && m.every((q, k) => Math.hypot(q[0] - theirs[k][0], q[1] - theirs[k][1]) <= 1.5));
+          if (!same) warnings.push(`двері ${label}: колізія кадру ${fc.frame + 1} не збігається з frameCollisions редактора`);
         }
         const [cx, cy] = doorCenter(closed);
         doors.push({ id: p.id, floor: lvl, cx: Math.round(cx * 10) / 10, cy: Math.round(cy * 10) / 10, closed, open: open ?? [] });

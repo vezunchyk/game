@@ -9,9 +9,11 @@
 //   2. Усередині групи ВСІ тайли йдуть за z, при рівному z — за y точки опори (чим нижче на екрані, тим пізніше).
 //      Теги з редактора (таблиця map-src/tags.json): «під гравцем» (напр. Підлога) малюється першою у своєму поверсі;
 //      «над гравцем» (напр. Балка) завжди накриває персонажа, коли перекриває його. Більше винятків немає. Усе інше (стіни, сходи, перемички, бордюр) — за z і y, без правил «для цього виду».
-//   3. Персонаж — у групі свого поверху. З тайлами він порівнюється лише за y ніг (z на нього не діє):
-//      малюється перед першим тайлом, який його перекриває і стоїть не вище за його ноги (sy >= y); тайл з тегом «над гравцем» — завжди.
-//      Рівні y: тайл над персонажем. Персонаж на сходах має level верхнього поверху.
+//   3. Персонаж — у групі свого поверху. З тайлами він порівнюється ЛИШЕ за y ніг (z на нього не діє):
+//      тайл, що перекриває персонажа і має sy >= y ніг (рівні — тайл), малюється НАД ним; тайл з sy < y — ПІД ним;
+//      тайл з тегом «над гравцем» — завжди над. Тайли між собою лишаються в порядку z,y: персонаж ставиться після
+//      останнього тайла «за ним», а тайли «перед ним», що в списку (через менший z) стоять раніше, домальовуються
+//      поверх нього — обрізані прямокутником персонажа. Персонаж на сходах має level верхнього поверху.
 //
 // БУДИНОК = група з редактора (напр. «б1», поле group у розміщення). «Я в будинку» = ноги стоять на ромбі підлоги
 // цього будинку на моєму поверсі. Тоді поверхи вище мого і дах цього будинку гаснуть; нижні поверхи не чіпаємо.
@@ -213,39 +215,49 @@ export class MapRenderer {
       for (const it of g.under) this.drawItem(ctx, it, v, now);
       const acts = actorsOf.get(g);
       if (!acts) { for (const it of g.stand) this.drawItem(ctx, it, v, now); continue; }
-      // Для кожного персонажа — індекс першого тайла, що його перекриває і стоїть не вище за його ноги.
-      const slots = acts.map((a) => ({ a, at: this.slotOf(g.stand, a) })).sort((p, q) => p.at - q.at || p.a.y - q.a.y);
+      // Для кожного персонажа — місце в списку і тайли «перед ним», що малюються раніше за нього (їх домалюємо поверх).
+      const slots = acts.map((a) => ({ a, ...this.slotOf(g.stand, a) })).sort((p, q) => p.at - q.at || p.a.y - q.a.y);
       let j = 0;
+      const put = (s: (typeof slots)[number]): void => {
+        s.a.draw();
+        if (!s.redo.length) return;
+        // Тайли, що перед персонажем за y, але стоять у списку раніше (менший z): домальовуємо лише в межах персонажа.
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(s.a.x - ACTOR_HALF_W, s.a.y - ACTOR_H, ACTOR_HALF_W * 2, ACTOR_H);
+        ctx.clip();
+        for (const it of s.redo) this.drawItem(ctx, it, v, now);
+        ctx.restore();
+      };
       for (let i = 0; i < g.stand.length; i++) {
-        while (j < slots.length && slots[j]!.at <= i) slots[j++]!.a.draw();
+        while (j < slots.length && slots[j]!.at <= i) put(slots[j++]!);
         this.drawItem(ctx, g.stand[i]!, v, now);
       }
-      while (j < slots.length) slots[j++]!.a.draw();
+      while (j < slots.length) put(slots[j++]!);
     }
   }
 
-  /** ?debug: точки опори (за ними сортується) всіх тайлів у кадрі. */
-  drawDebug(ctx: CanvasRenderingContext2D, v: View): void {
-    ctx.fillStyle = "rgba(255,230,0,0.95)";
-    for (const g of this.groups) {
-      for (const it of g.stand) {
-        if (it.ax < v.left || it.ax > v.right || it.sy < v.top || it.sy > v.bottom) continue;
-        ctx.fillRect(it.ax - 1, it.sy - 1, 3, 3);
-      }
-    }
-  }
-
-  /** Місце персонажа в списку: перед першим видимим тайлом, який його перекриває і має sy >= y ніг (або має тег «над гравцем»). */
-  private slotOf(list: Item[], a: Actor): number {
+  /**
+   * Місце персонажа в списку. Рішення лише за y ніг і тегом «над гравцем», z не враховується:
+   *  - «перед» персонажем = перекриває його і (sy >= y ніг або тег «над гравцем»); «за» ним = перекриває і sy < y.
+   *  - Немає конфлікту (усі «за» стоять у списку раніше за всі «перед») — як було: перед першим «перед».
+   *  - Конфлікт (тайл «перед» має менший z і стоїть у списку раніше за тайл «за»): персонаж іде після останнього «за»,
+   *    а ті «перед» тайли повертаються в redo — їх домалюють поверх персонажа.
+   */
+  private slotOf(list: Item[], a: Actor): { at: number; redo: Item[] } {
     const left = a.x - ACTOR_HALF_W, right = a.x + ACTOR_HALF_W, top = a.y - ACTOR_H, bottom = a.y;
+    const front: number[] = [];
+    let afterLastBehind = 0;
     for (let i = 0; i < list.length; i++) {
       const it = list[i]!;
-      if (it.sy < a.y && !it.over) continue; // тег «над гравцем» ігнорує порівняння по Y
       if (it.x >= right || it.x + it.w <= left || it.y >= bottom || it.y + it.h <= top) continue;
       if (this.alphaOf(it) <= 0.01) continue;
-      return i;
+      if (it.over || it.sy >= a.y) front.push(i);
+      else afterLastBehind = i + 1;
     }
-    return list.length;
+    const firstFront = front.length ? front[0]! : list.length;
+    if (firstFront >= afterLastBehind) return { at: firstFront, redo: [] };
+    return { at: afterLastBehind, redo: front.filter((i) => i < afterLastBehind).map((i) => list[i]!) };
   }
 
   /** Прозорість тайла: лише тайли будинку (з групою), і лише ті, що вище за мій поверх або дах. */
