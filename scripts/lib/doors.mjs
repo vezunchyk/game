@@ -17,4 +17,9 @@ export function frameWorldPolys(f, h, ax, ay, flipX, flipY, pv = { x: 0.5, y: 0.
   }
   return out;
 }
-export const polyCenter = (pts) => [pts.reduce((s, q) => s + q[0], 0) / pts.length, pts.reduce((s, q) => s + q[1], 0) / pts.length];
+// Точка для кнопки «двері поряд»: середина НИЖНЬОГО краю колізії (там, де двері стоять на землі) — по ній міряється відстань,
+// а по вертикалі вона вдвічі суворіша (ізометрія), тож центр усього багатокутника (вище за ноги) давав би замалий радіус.
+export const doorCenter = (pts) => {
+  const [a, b] = [...pts].sort((p, q) => q[1] - p[1]);
+  return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+};

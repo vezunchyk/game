@@ -11,7 +11,7 @@ import { Player } from "../server/game/Player.js";
 import { World } from "../server/game/World.js";
 import type { Door, GameMap, Poly } from "../server/map/MapLoader.js";
 // @ts-expect-error: збірка карти — звичайний .mjs без типів
-import { frameWorldPolys } from "../scripts/lib/doors.mjs";
+import { frameWorldPolys, doorCenter } from "../scripts/lib/doors.mjs";
 
 function poly(floor: number, pts: [number, number][]): Poly {
   const xs = pts.map((q) => q[0]), ys = pts.map((q) => q[1]);
@@ -49,6 +49,8 @@ export function run(): void {
   assert.deepEqual(ys(frameWorldPolys(f0, 30, 100, 200, false, true)[0] as [number, number][]), [205, 220]);
   assert.deepEqual(xs(frameWorldPolys({ ...f0, pivotX: undefined }, 30, 100, 200, false, false, { x: 0.25, y: 1 })[0] as [number, number][]), [97, 105], "кадр без pivot бере pivot за замовчуванням");
   assert.deepEqual(frameWorldPolys({ ...f0, collisions: [] }, 30, 0, 0, false, false), [], "кадр без колізії — порожньо");
+
+  assert.deepEqual(doorCenter([[-1121, -1720], [-1087, -1704], [-1087, -1647], [-1121, -1663]]), [-1104, -1655], "кнопка дверей міряється від середини нижнього краю колізії");
 
   // 2. isBlocked: закриті блокують у своєму місці, відчинені — у своєму; на іншому поверсі не діють
   const door = makeDoor("d1"); const map = makeMap([door]);

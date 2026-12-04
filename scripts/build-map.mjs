@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { decodePng, axisFromPicture, groundPoint, bottomHalfAxes } from "./lib/png.mjs";
 import { wallBands, pillarPoly } from "./lib/autocollide.mjs";
 import { classifyTile } from "./lib/folder-kinds.mjs";
-import { frameWorldPolys, polyCenter } from "./lib/doors.mjs";
+import { frameWorldPolys, doorCenter } from "./lib/doors.mjs";
 
 const src = process.argv[2];
 if (!src) {
@@ -263,7 +263,7 @@ for (const p of raw.placements) {
           if (mine && (mine.length !== theirs.length || mine.some((q, k) => Math.hypot(q[0] - theirs[k][0], q[1] - theirs[k][1]) > 1.5)))
             warnings.push(`двері ${label}: колізія кадру ${fc.frame + 1} не збігається з frameCollisions редактора`);
         }
-        const [cx, cy] = polyCenter(closed);
+        const [cx, cy] = doorCenter(closed);
         doors.push({ id: p.id, floor: lvl, cx: Math.round(cx * 10) / 10, cy: Math.round(cy * 10) / 10, closed, open: open ?? [] });
         doorIdx = doors.length;
       }
