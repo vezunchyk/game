@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { decodePng, axisFromPicture, groundPoint, bottomHalfAxes } from "./lib/png.mjs";
 import { wallBands, pillarPoly } from "./lib/autocollide.mjs";
 import { classifyTile } from "./lib/folder-kinds.mjs";
-import { doorFramePoly, polyCenter } from "./lib/doors.mjs";
+import { frameWorldPolys, polyCenter } from "./lib/doors.mjs";
 
 const src = process.argv[2];
 if (!src) {
@@ -80,7 +80,7 @@ const AXIS_NAME = ["невідомо", "L", "R"];
 // --- 1. Тайли, які реально використані на карті -----------------------------
 const usedIds = new Set(raw.placements.map((p) => p.tileId));
 const tiles = {};
-const pngInfo = new Map(); // tileId -> { png, fw } — для колізії дверей з кадрів
+const tileFrames = new Map(); // tileId -> tile.frames з редактора (або null) — pivot і колізія кадрів дверей
 const doors = []; // двері: { id, floor, cx, cy, closed, open }
 for (const id of usedIds) {
   const t = raw.tiles[id];
@@ -88,10 +88,19 @@ for (const id of usedIds) {
   const buf = Buffer.from(t.dataURL.split(",")[1], "base64");
   pngOut.push([id, buf]);
   const { w, h } = pngSize(buf);
-  const pv = tilePivot(t);
+  // Кадри з редактора (tile.frames): у кожного свій pivot і колізія. Без них — один pivot тайла, як раніше.
+  const fr = Array.isArray(t.frames) && t.frames.length > 1 ? t.frames : null;
+  const frames = fr ? fr.length : t.animFrames ? Number(t.animFrames) : 1;
+  const pv = fr ? { x: fr[0].pivotX ?? tilePivot(t).x, y: fr[0].pivotY ?? tilePivot(t).y } : tilePivot(t);
   const ga = gridAnchorOffset(t);
-  if (Array.isArray(t.frames) && t.frames.length > 1) warnings.push(`тайл ${id} має кадри різної ширини (tile.frames) — гра їх не підтримує`);
-  const frames = t.animFrames ? Number(t.animFrames) : 1;
+  if (fr) {
+    const fw0 = w / frames;
+    fr.forEach((f, i) => {
+      if (Math.abs((f.w ?? fw0) - fw0) > 0.5 || Math.abs((f.x ?? i * fw0) - i * fw0) > 0.5)
+        warnings.push(`тайл ${id}: кадр ${i + 1} має іншу ширину або зсув — гра підтримує лише кадри однакової ширини в рядок`);
+      if (f.pivotX == null || f.pivotY == null) warnings.push(`тайл ${id}: у кадру ${i + 1} немає pivot — взято pivot кадру 1`);
+    });
+  }
 
   // Вид, "внутрішня" позначка, світло/темно — з папки.
   const info = classifyTile(t, folderById, cfg);
@@ -107,7 +116,7 @@ for (const id of usedIds) {
 
   // Напрям: ЗА КАРТИНКОЮ (основне) і за папкою Світлі/Темні (друге джерело).
   const png = decodePng(buf);
-  pngInfo.set(id, { png, fw: w / frames });
+  tileFrames.set(id, fr);
   const gp = groundPoint(png, w / frames) || { bx: w / frames / 2, by: h };
   const pic = axisFromPicture(png, w / frames);
   const byShade = info.shade ? cfg.axisByShade[info.shade] : 0;
@@ -126,6 +135,14 @@ for (const id of usedIds) {
     gbx: gp.bx, gby: gp.by,
     ha: bottomHalfAxes(png, w / frames),
     frames,
+    // зсув малювання кадру i відносно кадру 1 через різні pivot (якір той самий): [dx, dy] у px; пишемо лише якщо справді є зсув
+    ...(() => {
+      if (!fr) return {};
+      const fo = fr.map((f) => [Math.round((pv.x - (f.pivotX ?? pv.x)) * (w / frames) * 10) / 10, Math.round((pv.y - (f.pivotY ?? pv.y)) * h * 10) / 10]);
+      return fo.some(([dx, dy]) => dx !== 0 || dy !== 0) ? { fo } : {};
+    })(),
+    // яким кадром показувати закриті / відчинені двері: за позначкою стану кадру (state: "closed" / "open"), інакше 1-й і 2-й
+    ...(fr ? { df: [Math.max(0, fr.findIndex((f) => f.state === "closed")), (() => { const i = fr.findIndex((f) => f.state === "open"); return i >= 0 ? i : 1; })()] } : {}),
     frameMs: t.animFrameMs ? Number(t.animFrameMs) : 150,
     loop: t.animLoop ? 1 : 0,
     kind,
@@ -220,18 +237,36 @@ for (const p of raw.placements) {
   // Автоколізія з виду тайла (стіни/огорожа — смуга за лінією основи, кути — з форми низу; стовпи — коло).
   const lvl = Math.max(1, tFloor);
   const cc = cfg.collision || {};
-  // Двері (тег «Двері»): тайл з 2 кадрами; колізія кожного кадру — смуга за лінією низу силуету. Стан дверей на сервері.
+  // Двері (тег «Двері»): тайл з кадрами з редактора; колізію кожного кадру малює редактор (tile.frames[i].collisions).
+  // Закриті/відчинені — за позначкою state кадру (t.df), поки її нема — кадр 1 і кадр 2. Стан дверей зберігає сервер.
   let doorIdx = 0;
   if (eff.door && !p.isRoof) {
-    const pi = pngInfo.get(p.tileId), label = `${p.id ?? p.tileId} (тайл ${p.tileId} «${t.name ?? ""}»)`;
-    if (t.frames !== 2 || !pi) warnings.push(`двері ${label}: потрібен тайл рівно з 2 кадрами (1 — закриті, 2 — відчинені); гра ці двері пропускає`);
+    const fr = tileFrames.get(p.tileId), label = `${p.id ?? p.tileId} (тайл ${p.tileId} «${t.name ?? ""}»)`;
+    if (!fr || fr.length < 2) warnings.push(`двері ${label}: потрібен тайл з кадрами з редактора (закриті/відчинені); гра ці двері пропускає`);
+    else if (!p.id) warnings.push(`двері ${label}: у розміщення нема id — стан дверей не вдасться зберегти; пропущено`);
     else {
-      const T = (cc.door && cc.door.thickness) || 6;
-      const closed = doorFramePoly(pi.png, pi.fw, 0, x0, y0, !!p.flipX, !!p.flipY, T);
-      const open = doorFramePoly(pi.png, pi.fw, 1, x0, y0, !!p.flipX, !!p.flipY, T);
-      if (!closed || !open) warnings.push(`двері ${label}: у кадрі нема видимих пікселів — колізію не побудовано, двері пропущено`);
-      else if (!p.id) warnings.push(`двері ${label}: у розміщення нема id — стан дверей не вдасться зберегти; пропущено`);
-      else { const [cx, cy] = polyCenter(closed); doors.push({ id: p.id, floor: lvl, cx: Math.round(cx * 10) / 10, cy: Math.round(cy * 10) / 10, closed, open }); doorIdx = doors.length; }
+      const polyOf = (i) => {
+        const polys = frameWorldPolys(fr[i], t.h, ax, ay, !!p.flipX, !!p.flipY, { x: t.px, y: t.py });
+        if (polys.length > 1) warnings.push(`двері ${label}: у кадрі ${i + 1} кілька багатокутників колізії — взято перший`);
+        return polys[0] ?? null;
+      };
+      const closed = polyOf(t.df[0]);
+      const open = polyOf(t.df[1]);
+      if (!closed) warnings.push(`двері ${label}: у кадрі «закриті» немає колізії — двері пропущено`);
+      else {
+        if (!open) warnings.push(`двері ${label}: у кадрі «відчинені» немає колізії — відчинені двері вільно прохідні`);
+        // Звірка з frameCollisions редактора (готові світові координати) — ловить розбіжність формул.
+        for (const fc of raw.frameCollisions || []) {
+          if (fc.placementId !== p.id || p.flipX || p.flipY) continue;
+          const mine = fc.frame === t.df[0] ? closed : fc.frame === t.df[1] ? open : null;
+          const theirs = (fc.pts || []).map((q) => [q.x, q.y]);
+          if (mine && (mine.length !== theirs.length || mine.some((q, k) => Math.hypot(q[0] - theirs[k][0], q[1] - theirs[k][1]) > 1.5)))
+            warnings.push(`двері ${label}: колізія кадру ${fc.frame + 1} не збігається з frameCollisions редактора`);
+        }
+        const [cx, cy] = polyCenter(closed);
+        doors.push({ id: p.id, floor: lvl, cx: Math.round(cx * 10) / 10, cy: Math.round(cy * 10) / 10, closed, open: open ?? [] });
+        doorIdx = doors.length;
+      }
     }
   }
   if ((t.kind === "wall" || t.kind === "fence") && !p.isRoof) {
@@ -366,7 +401,7 @@ fs.rmSync(OUT_TILES, { recursive: true, force: true });
 fs.mkdirSync(OUT_TILES, { recursive: true });
 for (const [id, buf] of pngOut) fs.writeFileSync(path.join(OUT_TILES, `${id}.png`), buf);
 fs.writeFileSync("data/server-map.json", JSON.stringify({ name: raw.name, bounds, collisions, transitions: looseTransitions, stairs, floorMask, spawns, doors }));
-fs.writeFileSync("public/assets/map.json", JSON.stringify({ format: 8, name: raw.name, bounds, tiles, groups: groups.map(([, g]) => g), buildings: [...buildingByName.values()], doors: doors.map((d) => ({ id: d.id, floor: d.floor, cx: d.cx, cy: d.cy })), placements }));
+fs.writeFileSync("public/assets/map.json", JSON.stringify({ format: 9, name: raw.name, bounds, tiles, groups: groups.map(([, g]) => g), buildings: [...buildingByName.values()], doors: doors.map((d) => ({ id: d.id, floor: d.floor, cx: d.cx, cy: d.cy })), placements }));
 
 // Для режиму ?debug у клієнті (малює колізії поверх карти). Грі НЕ потрібен.
 fs.writeFileSync("public/assets/debug-collisions.json", JSON.stringify(collisions.map((c) => c.pts)));

@@ -31,6 +31,10 @@ const ROOF_KEY = 1000;
 
 interface TileInfo {
   w: number; h: number; frames: number; frameMs: number; loop: number;
+  /** Зсув малювання кадру відносно кадру 1 (різні pivot): [dx, dy]. Немає — усі кадри в одному місці. */
+  fo?: [number, number][];
+  /** Двері: номери кадрів [закриті, відчинені] (за позначкою стану кадру в редакторі). */
+  df?: [number, number];
 }
 interface GroupInfo { floor: number; roof: number; }
 
@@ -63,6 +67,8 @@ interface Item {
   img: HTMLImageElement;
   x: number; y: number; w: number; h: number;
   frames: number; frameMs: number; loop: boolean;
+  fo?: [number, number][];
+  df: [number, number];
   flipX: boolean; flipY: boolean;
   /** Точка, навколо якої віддзеркалюється. */
   pvx: number; pvy: number;
@@ -115,7 +121,7 @@ export class MapRenderer {
 
   async load(): Promise<void> {
     const map = (await (await fetch("/assets/map.json", { cache: "no-store" })).json()) as MapFile;
-    if (map.format !== 8) {
+    if (map.format !== 9) {
       // Клієнт і карта з різних версій — малювати нічого, інакше вийде «каша».
       const msg = "Версії не збігаються: map.json старий (format " + map.format + "), а клієнт новий. Онови всю гру з одного архіву.";
       const d = document.createElement("div");
@@ -157,7 +163,7 @@ export class MapRenderer {
       const floor = g.roof ? ROOF_KEY : g.floor;
       const item: Item = {
         img: imgs.get(p[0])!, x: p[1], y: p[2], w: t.w / t.frames, h: t.h,
-        frames: t.frames, frameMs: t.frameMs, loop: t.loop === 1,
+        frames: t.frames, frameMs: t.frameMs, loop: t.loop === 1, fo: t.fo, df: t.df ?? [0, 1],
         flipX: (p[5] & 1) !== 0, flipY: (p[5] & 2) !== 0, pvx: p[8], pvy: p[9],
         z: p[3], ax: p[11], sy: p[12], ground: (p[5] & 128) !== 0, over: (p[5] & 256) !== 0, floor, building, door: p[15] ?? 0,
       };
@@ -263,18 +269,20 @@ export class MapRenderer {
     const alpha = this.alphaOf(it);
     if (alpha <= 0.01) return;
     if (it.x >= v.right || it.x + it.w <= v.left || it.y >= v.bottom || it.y + it.h <= v.top) return;
-    // Як у редакторі: анімація стоїть на кадрі 1, а крутиться лише з галочкою "Грати постійно".
-    const frame = it.door ? (this.doorOpen[it.door - 1] ? 1 : 0) : it.frames > 1 && it.loop ? Math.floor(now / it.frameMs) % it.frames : 0;
+    // Двері: кадр за станом (закриті/відчинені — з позначки кадру). Решта: стоїть на кадрі 1, а крутиться лише з галочкою "Грати постійно".
+    const frame = it.door ? it.df[this.doorOpen[it.door - 1] ? 1 : 0] : it.frames > 1 && it.loop ? Math.floor(now / it.frameMs) % it.frames : 0;
+    // Кожен кадр має свій pivot: якір один, а картинка кадру зсунута на fo[frame] (до віддзеркалення — воно навколо якоря).
+    const dx = it.fo?.[frame]?.[0] ?? 0, dy = it.fo?.[frame]?.[1] ?? 0;
     if (alpha < 1) ctx.globalAlpha = alpha;
     if (it.flipX || it.flipY) {
       // Віддзеркалення навколо pivot (як у редакторі).
       ctx.save();
       ctx.translate(it.pvx, it.pvy);
       ctx.scale(it.flipX ? -1 : 1, it.flipY ? -1 : 1);
-      ctx.drawImage(it.img, frame * it.w, 0, it.w, it.h, it.x - it.pvx, it.y - it.pvy, it.w, it.h);
+      ctx.drawImage(it.img, frame * it.w, 0, it.w, it.h, it.x + dx - it.pvx, it.y + dy - it.pvy, it.w, it.h);
       ctx.restore();
     } else {
-      ctx.drawImage(it.img, frame * it.w, 0, it.w, it.h, it.x, it.y, it.w, it.h);
+      ctx.drawImage(it.img, frame * it.w, 0, it.w, it.h, it.x + dx, it.y + dy, it.w, it.h);
     }
     if (alpha < 1) ctx.globalAlpha = 1;
   }

@@ -4,7 +4,6 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import zlib from "node:zlib";
 import { DOOR_REACH } from "../shared/constants.js";
 import { isBlocked } from "../server/game/Collision.js";
 import { loadDoorState, saveDoorState } from "../server/game/DoorStore.js";
@@ -12,9 +11,7 @@ import { Player } from "../server/game/Player.js";
 import { World } from "../server/game/World.js";
 import type { Door, GameMap, Poly } from "../server/map/MapLoader.js";
 // @ts-expect-error: збірка карти — звичайний .mjs без типів
-import { doorFramePoly } from "../scripts/lib/doors.mjs";
-// @ts-expect-error
-import { decodePng } from "../scripts/lib/png.mjs";
+import { frameWorldPolys } from "../scripts/lib/doors.mjs";
 
 function poly(floor: number, pts: [number, number][]): Poly {
   const xs = pts.map((q) => q[0]), ys = pts.map((q) => q[1]);
@@ -36,30 +33,22 @@ function player(world: World, x: number, y: number, floor = 1): Player {
   const p = world.addPlayer("p" + world.players.size, x, y); p.x = x; p.y = y; p.floor = floor; return p;
 }
 
-// --- крихітний PNG (RGBA) для перевірки колізії з кадрів ---
-function png(w: number, h: number, opaque: (x: number, y: number) => boolean): Buffer {
-  const raw = Buffer.alloc((w * 4 + 1) * h);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const o = y * (w * 4 + 1) + 1 + x * 4; raw[o] = 90; raw[o + 1] = 60; raw[o + 2] = 40; raw[o + 3] = opaque(x, y) ? 255 : 0; }
-  const crc = (b: Buffer) => { let c = ~0; for (const x of b) { c ^= x; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)); } return ~c >>> 0; };
-  const chunk = (t: string, d: Buffer) => { const len = Buffer.alloc(4); len.writeUInt32BE(d.length); const td = Buffer.concat([Buffer.from(t), d]); const c = Buffer.alloc(4); c.writeUInt32BE(crc(td)); return Buffer.concat([len, td, c]); };
-  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 6;
-  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
-}
-
 export function run(): void {
-  // 1. Колізія з кадрів: лист 40x30 = два кадри 20x30. Кадр 1: стулка в лівій половині (рядки 10..24), кадр 2: у правій (рядки 4..18).
-  const sheet = decodePng(png(40, 30, (x, y) => (x < 20 ? x >= 2 && x < 10 && y >= 10 && y < 25 : x >= 30 && x < 38 && y >= 4 && y < 19)));
-  const closed = doorFramePoly(sheet, 20, 0, 100, 200, false, false, 6) as [number, number][];
-  const open = doorFramePoly(sheet, 20, 1, 100, 200, false, false, 6) as [number, number][];
-  assert.ok(closed && open, "обидва кадри дають багатокутник");
+  // 1. Колізія й pivot кадру з редактора: точки в пікселях ЛИСТА кадрів, у кожного кадру свій pivot, якір один.
+  const f0 = { x: 0, w: 20, pivotX: 0.5, pivotY: 1, collisions: [{ shape: "poly", pts: [{ x: 2, y: 10 }, { x: 10, y: 10 }, { x: 10, y: 25 }, { x: 2, y: 25 }] }] };
+  const f1 = { x: 20, w: 20, pivotX: 0.25, pivotY: 0.5, collisions: [{ shape: "poly", pts: [{ x: 30, y: 4 }, { x: 38, y: 4 }, { x: 38, y: 19 }, { x: 30, y: 19 }] }] };
   const xs = (a: [number, number][]) => [Math.min(...a.map((q) => q[0])), Math.max(...a.map((q) => q[0]))];
   const ys = (a: [number, number][]) => [Math.min(...a.map((q) => q[1])), Math.max(...a.map((q) => q[1]))];
-  assert.deepEqual(xs(closed), [102.5, 109.5], "закриті: по x лише там, де є піксели (пусте місце кадру не рахується)");
-  assert.deepEqual(ys(closed), [200 + 25 - 6, 200 + 25], "колізія — смуга T=6 над НИЗОМ силуету (рядок 25), а не вся висота стулки");
-  assert.deepEqual(xs(open), [110.5, 117.5], "відчинені: беруться з другого кадру листа, а не з першого");
-  const flipped = doorFramePoly(sheet, 20, 0, 100, 200, true, false, 6) as [number, number][];
-  assert.deepEqual(xs(flipped), [100 + (20 - 9.5), 100 + (20 - 2.5)], "віддзеркалені двері: колізія віддзеркалюється разом з картинкою");
-  assert.equal(doorFramePoly(decodePng(png(40, 30, () => false)), 20, 0, 0, 0, false, false), null, "порожній кадр — без колізії");
+  const closed = frameWorldPolys(f0, 30, 100, 200, false, false)[0] as [number, number][];
+  const open = frameWorldPolys(f1, 30, 100, 200, false, false)[0] as [number, number][];
+  assert.deepEqual(xs(closed), [92, 100], "кадр 1: світова точка = якір + (піксель - pivot кадру)");
+  assert.deepEqual(ys(closed), [180, 195]);
+  assert.deepEqual(xs(open), [105, 113], "кадр 2: від кадру віднімається і його зсув у листі (x = 20), і його власний pivot");
+  assert.deepEqual(ys(open), [189, 204]);
+  assert.deepEqual(xs(frameWorldPolys(f0, 30, 100, 200, true, false)[0] as [number, number][]), [100, 108], "віддзеркалення навколо якоря");
+  assert.deepEqual(ys(frameWorldPolys(f0, 30, 100, 200, false, true)[0] as [number, number][]), [205, 220]);
+  assert.deepEqual(xs(frameWorldPolys({ ...f0, pivotX: undefined }, 30, 100, 200, false, false, { x: 0.25, y: 1 })[0] as [number, number][]), [97, 105], "кадр без pivot бере pivot за замовчуванням");
+  assert.deepEqual(frameWorldPolys({ ...f0, collisions: [] }, 30, 0, 0, false, false), [], "кадр без колізії — порожньо");
 
   // 2. isBlocked: закриті блокують у своєму місці, відчинені — у своєму; на іншому поверсі не діють
   const door = makeDoor("d1"); const map = makeMap([door]);
