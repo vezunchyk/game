@@ -9,7 +9,7 @@ const view = { left: -1000, top: -1000, right: 1000, bottom: 1000 };
 function fakeCtx(log: string[]) {
   const ctx: any = {
     globalAlpha: 1,
-    save() {}, restore() {}, translate() {}, scale() {}, beginPath() {}, rect() {}, clip() {},
+    save() {}, restore() {}, translate() {}, scale() {},
     drawImage(img: any) { log.push(img.id + (ctx.globalAlpha < 1 ? "~" : "")); },
   };
   return ctx as CanvasRenderingContext2D;
@@ -50,7 +50,7 @@ const P = (x: number, y: number, level?: number) => [{ name: "P", x, y, level }]
 export function run(): void {
   const tiles = {
     gr: tile({ w: 66, h: 33 }), wall: tile(), beam: tile({ h: 60 }), trim: tile(), stairs: tile({ w: 66, h: 97 }),
-    roof: tile({ w: 64, h: 40 }), step: tile({ w: 56, h: 40 }), door: tile(), front: tile(),
+    roof: tile({ w: 64, h: 40 }), step: tile({ w: 56, h: 40 }),
   };
 
   // 1. Правило y: персонаж ПЕРЕД стіною (y більший) — після неї; ЗА стіною — до неї; рівні y — тайл над персонажем.
@@ -111,13 +111,6 @@ export function run(): void {
   assert.deepEqual(frame(r9, P(300, 0)), ["beam", "P"], "не перекриває (збоку) — тег нічого не змінює");
   const r9b = make(tiles, [place("beam", 0, -20, { z: 16 })]);
   assert.deepEqual(frame(r9b, P(0, 0)), ["beam", "P"], "без тега балка — звичайний тайл за правилом Y");
-
-  // 10. z на персонажа не діє: двері (z22, sy 0) і тайл ПЕРЕД ними (z21, sy 20) — персонаж на y=10 (перед дверима, за тайлом).
-  //     Тайл z21 стоїть у списку раніше за двері, але за y він над персонажем -> домальовується поверх нього; двері — під ним.
-  const r10 = make(tiles, [place("door", 0, 0, { z: 22 }), place("front", 0, 20, { z: 21 })].concat([]));
-  assert.deepEqual(frame(r10, P(0, 10)), ["front", "door", "P", "front"], "двері під персонажем, тайл перед ним — над ним (домальовано)");
-  assert.deepEqual(frame(r10, P(0, 30)), ["front", "door", "P"], "персонаж перед усім — над усім");
-  assert.deepEqual(frame(r10, P(0, -10)), ["P", "front", "door"], "персонаж за всім — без домальовування");
 
   console.log("render: OK");
 }

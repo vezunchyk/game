@@ -9,11 +9,9 @@
 //   2. Усередині групи ВСІ тайли йдуть за z, при рівному z — за y точки опори (чим нижче на екрані, тим пізніше).
 //      Теги з редактора (таблиця map-src/tags.json): «під гравцем» (напр. Підлога) малюється першою у своєму поверсі;
 //      «над гравцем» (напр. Балка) завжди накриває персонажа, коли перекриває його. Більше винятків немає. Усе інше (стіни, сходи, перемички, бордюр) — за z і y, без правил «для цього виду».
-//   3. Персонаж — у групі свого поверху. З тайлами він порівнюється ЛИШЕ за y ніг (z на нього не діє):
-//      тайл, що перекриває персонажа і має sy >= y ніг (рівні — тайл), малюється НАД ним; тайл з sy < y — ПІД ним;
-//      тайл з тегом «над гравцем» — завжди над. Тайли між собою лишаються в порядку z,y: персонаж ставиться після
-//      останнього тайла «за ним», а тайли «перед ним», що в списку (через менший z) стоять раніше, домальовуються
-//      поверх нього — обрізані прямокутником персонажа. Персонаж на сходах має level верхнього поверху.
+//   3. Персонаж — у групі свого поверху. З тайлами він порівнюється лише за y ніг (z на нього не діє):
+//      малюється перед першим тайлом, який його перекриває і стоїть не вище за його ноги (sy >= y); тайл з тегом «над гравцем» — завжди.
+//      Рівні y: тайл над персонажем. Персонаж на сходах має level верхнього поверху.
 //
 // БУДИНОК = група з редактора (напр. «б1», поле group у розміщення). «Я в будинку» = ноги стоять на ромбі підлоги
 // цього будинку на моєму поверсі. Тоді поверхи вище мого і дах цього будинку гаснуть; нижні поверхи не чіпаємо.
@@ -33,10 +31,8 @@ const ROOF_KEY = 1000;
 
 interface TileInfo {
   w: number; h: number; frames: number; frameMs: number; loop: number;
-  /** Зсув малювання кадру відносно кадру 1 (різні pivot): [dx, dy]. Немає — усі кадри в одному місці. */
+  /** Зсув кадрів відносно кадру 1 (px): у кожного кадру в редакторі своя точка прив'язки. Немає поля — усі кадри на одному місці. */
   fo?: [number, number][];
-  /** Двері: номери кадрів [закриті, відчинені] (за позначкою стану кадру в редакторі). */
-  df?: [number, number];
 }
 interface GroupInfo { floor: number; roof: number; }
 
@@ -69,8 +65,8 @@ interface Item {
   img: HTMLImageElement;
   x: number; y: number; w: number; h: number;
   frames: number; frameMs: number; loop: boolean;
-  fo?: [number, number][];
-  df: [number, number];
+  /** Зсув кадрів за їхніми pivot (див. TileInfo.fo). */
+  fo: [number, number][] | null;
   flipX: boolean; flipY: boolean;
   /** Точка, навколо якої віддзеркалюється. */
   pvx: number; pvy: number;
@@ -123,7 +119,7 @@ export class MapRenderer {
 
   async load(): Promise<void> {
     const map = (await (await fetch("/assets/map.json", { cache: "no-store" })).json()) as MapFile;
-    if (map.format !== 9) {
+    if (map.format !== 8) {
       // Клієнт і карта з різних версій — малювати нічого, інакше вийде «каша».
       const msg = "Версії не збігаються: map.json старий (format " + map.format + "), а клієнт новий. Онови всю гру з одного архіву.";
       const d = document.createElement("div");
@@ -165,7 +161,7 @@ export class MapRenderer {
       const floor = g.roof ? ROOF_KEY : g.floor;
       const item: Item = {
         img: imgs.get(p[0])!, x: p[1], y: p[2], w: t.w / t.frames, h: t.h,
-        frames: t.frames, frameMs: t.frameMs, loop: t.loop === 1, fo: t.fo, df: t.df ?? [0, 1],
+        frames: t.frames, frameMs: t.frameMs, loop: t.loop === 1, fo: t.fo ?? null,
         flipX: (p[5] & 1) !== 0, flipY: (p[5] & 2) !== 0, pvx: p[8], pvy: p[9],
         z: p[3], ax: p[11], sy: p[12], ground: (p[5] & 128) !== 0, over: (p[5] & 256) !== 0, floor, building, door: p[15] ?? 0,
       };
@@ -215,49 +211,39 @@ export class MapRenderer {
       for (const it of g.under) this.drawItem(ctx, it, v, now);
       const acts = actorsOf.get(g);
       if (!acts) { for (const it of g.stand) this.drawItem(ctx, it, v, now); continue; }
-      // Для кожного персонажа — місце в списку і тайли «перед ним», що малюються раніше за нього (їх домалюємо поверх).
-      const slots = acts.map((a) => ({ a, ...this.slotOf(g.stand, a) })).sort((p, q) => p.at - q.at || p.a.y - q.a.y);
+      // Для кожного персонажа — індекс першого тайла, що його перекриває і стоїть не вище за його ноги.
+      const slots = acts.map((a) => ({ a, at: this.slotOf(g.stand, a) })).sort((p, q) => p.at - q.at || p.a.y - q.a.y);
       let j = 0;
-      const put = (s: (typeof slots)[number]): void => {
-        s.a.draw();
-        if (!s.redo.length) return;
-        // Тайли, що перед персонажем за y, але стоять у списку раніше (менший z): домальовуємо лише в межах персонажа.
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(s.a.x - ACTOR_HALF_W, s.a.y - ACTOR_H, ACTOR_HALF_W * 2, ACTOR_H);
-        ctx.clip();
-        for (const it of s.redo) this.drawItem(ctx, it, v, now);
-        ctx.restore();
-      };
       for (let i = 0; i < g.stand.length; i++) {
-        while (j < slots.length && slots[j]!.at <= i) put(slots[j++]!);
+        while (j < slots.length && slots[j]!.at <= i) slots[j++]!.a.draw();
         this.drawItem(ctx, g.stand[i]!, v, now);
       }
-      while (j < slots.length) put(slots[j++]!);
+      while (j < slots.length) slots[j++]!.a.draw();
     }
   }
 
-  /**
-   * Місце персонажа в списку. Рішення лише за y ніг і тегом «над гравцем», z не враховується:
-   *  - «перед» персонажем = перекриває його і (sy >= y ніг або тег «над гравцем»); «за» ним = перекриває і sy < y.
-   *  - Немає конфлікту (усі «за» стоять у списку раніше за всі «перед») — як було: перед першим «перед».
-   *  - Конфлікт (тайл «перед» має менший z і стоїть у списку раніше за тайл «за»): персонаж іде після останнього «за»,
-   *    а ті «перед» тайли повертаються в redo — їх домалюють поверх персонажа.
-   */
-  private slotOf(list: Item[], a: Actor): { at: number; redo: Item[] } {
+  /** ?debug: точки опори (за ними сортується) всіх тайлів у кадрі. */
+  drawDebug(ctx: CanvasRenderingContext2D, v: View): void {
+    ctx.fillStyle = "rgba(255,230,0,0.95)";
+    for (const g of this.groups) {
+      for (const it of g.stand) {
+        if (it.ax < v.left || it.ax > v.right || it.sy < v.top || it.sy > v.bottom) continue;
+        ctx.fillRect(it.ax - 1, it.sy - 1, 3, 3);
+      }
+    }
+  }
+
+  /** Місце персонажа в списку: перед першим видимим тайлом, який його перекриває і має sy >= y ніг (або має тег «над гравцем»). */
+  private slotOf(list: Item[], a: Actor): number {
     const left = a.x - ACTOR_HALF_W, right = a.x + ACTOR_HALF_W, top = a.y - ACTOR_H, bottom = a.y;
-    const front: number[] = [];
-    let afterLastBehind = 0;
     for (let i = 0; i < list.length; i++) {
       const it = list[i]!;
+      if (it.sy < a.y && !it.over) continue; // тег «над гравцем» ігнорує порівняння по Y
       if (it.x >= right || it.x + it.w <= left || it.y >= bottom || it.y + it.h <= top) continue;
       if (this.alphaOf(it) <= 0.01) continue;
-      if (it.over || it.sy >= a.y) front.push(i);
-      else afterLastBehind = i + 1;
+      return i;
     }
-    const firstFront = front.length ? front[0]! : list.length;
-    if (firstFront >= afterLastBehind) return { at: firstFront, redo: [] };
-    return { at: afterLastBehind, redo: front.filter((i) => i < afterLastBehind).map((i) => list[i]!) };
+    return list.length;
   }
 
   /** Прозорість тайла: лише тайли будинку (з групою), і лише ті, що вище за мій поверх або дах. */
@@ -281,20 +267,21 @@ export class MapRenderer {
     const alpha = this.alphaOf(it);
     if (alpha <= 0.01) return;
     if (it.x >= v.right || it.x + it.w <= v.left || it.y >= v.bottom || it.y + it.h <= v.top) return;
-    // Двері: кадр за станом (закриті/відчинені — з позначки кадру). Решта: стоїть на кадрі 1, а крутиться лише з галочкою "Грати постійно".
-    const frame = it.door ? it.df[this.doorOpen[it.door - 1] ? 1 : 0] : it.frames > 1 && it.loop ? Math.floor(now / it.frameMs) % it.frames : 0;
-    // Кожен кадр має свій pivot: якір один, а картинка кадру зсунута на fo[frame] (до віддзеркалення — воно навколо якоря).
-    const dx = it.fo?.[frame]?.[0] ?? 0, dy = it.fo?.[frame]?.[1] ?? 0;
+    // Як у редакторі: анімація стоїть на кадрі 1, а крутиться лише з галочкою "Грати постійно".
+    const frame = it.door ? (this.doorOpen[it.door - 1] ? 1 : 0) : it.frames > 1 && it.loop ? Math.floor(now / it.frameMs) % it.frames : 0;
+    // Кожен кадр стоїть за СВОЄЮ точкою прив'язки: зсув кадру відносно кадру 1.
+    const off = it.fo?.[frame];
+    const ox = off ? off[0] : 0, oy = off ? off[1] : 0;
     if (alpha < 1) ctx.globalAlpha = alpha;
     if (it.flipX || it.flipY) {
       // Віддзеркалення навколо pivot (як у редакторі).
       ctx.save();
       ctx.translate(it.pvx, it.pvy);
       ctx.scale(it.flipX ? -1 : 1, it.flipY ? -1 : 1);
-      ctx.drawImage(it.img, frame * it.w, 0, it.w, it.h, it.x + dx - it.pvx, it.y + dy - it.pvy, it.w, it.h);
+      ctx.drawImage(it.img, frame * it.w, 0, it.w, it.h, it.x + ox - it.pvx, it.y + oy - it.pvy, it.w, it.h);
       ctx.restore();
     } else {
-      ctx.drawImage(it.img, frame * it.w, 0, it.w, it.h, it.x + dx, it.y + dy, it.w, it.h);
+      ctx.drawImage(it.img, frame * it.w, 0, it.w, it.h, it.x + ox, it.y + oy, it.w, it.h);
     }
     if (alpha < 1) ctx.globalAlpha = 1;
   }

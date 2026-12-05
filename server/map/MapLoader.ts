@@ -44,7 +44,7 @@ export interface Stair {
 /** Ромб підлоги поверху 2+: гравець на цьому поверсі стоїть лише всередині ромбів (див. isBlocked). */
 export interface FloorTile { floor: number; cx: number; cy: number; hw: number; hh: number; }
 
-/** Двері: набір багатокутників колізії для кожного стану (закриті/відчинені), стан спільний для всіх гравців. */
+/** Двері: колізії кадрів (закриті/відчинені — по кілька багатокутників) з редактора і зона дверей; стан спільний для всіх гравців. */
 export interface Door {
   /** Стабільний id (id розміщення з редактора): за ним зберігається стан між перезапусками. */
   id: string;
@@ -52,11 +52,13 @@ export interface Door {
   /** Центр дверей — від нього міряється відстань «гравець поряд». */
   cx: number;
   cy: number;
+  /** Колізія кадру 1 (закриті двері). */
   closed: Poly[];
+  /** Колізія кадру 2 (відчинені двері). */
   open: Poly[];
+  /** Зона дверей (область «двері» з редактора): поки в ній хтось стоїть, двері не зачиняються; відчиняючись, вони виштовхують усіх з неї. */
+  zone: Poly[];
   isOpen: boolean;
-  /** Коли двері востаннє змінили стан (мс), щоб їх не можна було смикати без кінця. */
-  lastToggleAt: number;
 }
 
 export interface Bounds {
@@ -116,17 +118,13 @@ export function loadMap(file: string): GameMap {
   const floorMask: FloorTile[] = (raw.floorMask ?? []).map(
     ([floor, cx, cy, hw, hh]: [number, number, number, number, number]) => ({ floor, cx, cy, hw, hh }),
   );
-  // Двері: closed/open — список багатокутників (старий формат — один багатокутник [[x, y], ...] — теж читається).
-  type RawPoly = [number, number][];
-  const polysOf = (v: RawPoly | RawPoly[] | undefined, floor: number): Poly[] => {
-    if (!Array.isArray(v) || v.length === 0) return [];
-    const list: RawPoly[] = Array.isArray(v[0]![0]) ? (v as RawPoly[]) : [v as RawPoly];
-    return list.filter((pts) => pts.length >= 3).map((pts) => toPoly({ pts }, floor));
-  };
   const doors: Door[] = (raw.doors ?? []).map(
-    (d: { id: string; floor: number; cx: number; cy: number; closed: RawPoly | RawPoly[]; open?: RawPoly | RawPoly[] }) => ({
+    (d: { id: string; floor: number; cx: number; cy: number; closed: [number, number][][]; open: [number, number][][]; zone: [number, number][][] }) => ({
       id: d.id, floor: d.floor, cx: d.cx, cy: d.cy,
-      closed: polysOf(d.closed, d.floor), open: polysOf(d.open, d.floor), isOpen: false, lastToggleAt: 0,
+      closed: d.closed.map((pts) => toPoly({ pts }, d.floor)),
+      open: d.open.map((pts) => toPoly({ pts }, d.floor)),
+      zone: d.zone.map((pts) => toPoly({ pts }, d.floor)),
+      isOpen: false,
     }),
   );
   const doorsById = new Map<string, Door>(doors.map((d) => [d.id, d]));

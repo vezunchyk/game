@@ -2,11 +2,11 @@
 // server/game/World.ts
 // Ігровий світ: карта + всі гравці онлайн. Єдине місце, що змінює стан гри.
 // ============================================================================
-import { DOOR_COOLDOWN_MS, DOOR_NUDGE_MAX, DOOR_REACH, ISO_Y_SCALE } from "../../shared/constants.js";
+import { DOOR_PUSH_MAX, DOOR_REACH } from "../../shared/constants.js";
 import type { MsgDoors, MsgSnapshot, PlayerState } from "../../shared/protocol.js";
 import { config } from "../config.js";
 import type { Door, GameMap } from "../map/MapLoader.js";
-import { isBlocked, polysBlockFoot, segmentFree } from "./Collision.js";
+import { footInPolys, isBlocked } from "./Collision.js";
 import { stepPlayer } from "./Movement.js";
 import { Player } from "./Player.js";
 
@@ -61,53 +61,57 @@ export class World {
 
   /**
    * Гравець хоче відчинити (open = true) або зачинити (open = false) двері id. Повертає true, якщо стан змінився.
-   * Правила: той самий поверх, гравець поряд (DOOR_REACH; по вертикалі вдвічі менше — ізометрія), після зміни стану
-   * DOOR_COOLDOWN_MS не можна міняти знову. Зачиняються лише коли в проході нікого нема (інакше мовчки лишаються відчиненими).
-   * Відчиняються завжди; усіх, хто стоїть там, де постане відчинена стулка, двері відсувають до найближчого вільного місця.
+   * Правила: той самий поверх, гравець поряд (DOOR_REACH; по вертикалі вдвічі менше — ізометрія).
+   * Зачинити не можна, поки в зоні дверей (або в колізії закритих дверей) стоїть хоч один гравець: двері лишаються відчиненими.
+   * Відчиняючись, двері виштовхують усіх з зони (і з-під відчиненої стулки) у найближчу вільну точку.
+   * Якщо комусь нікуди відійти, двері не відчиняються: нікого не закине в стіну чи в колізію.
    */
-  setDoor(player: Player, id: string, open: boolean, now: number = Date.now()): boolean {
+  setDoor(player: Player, id: string, open: boolean): boolean {
     const door = this.map.doorsById.get(id);
     if (!door || door.isOpen === open) return false;
     if (player.floor !== door.floor || player.stair >= 0) return false;
     if (Math.hypot(player.x - door.cx, (player.y - door.cy) * 2) > DOOR_REACH) return false;
-    if (now - door.lastToggleAt < DOOR_COOLDOWN_MS) return false;
+    const onFloor = [...this.players.values()].filter((p) => p.floor === door.floor);
     if (!open) {
-      for (const p of this.players.values()) {
-        if (p.floor === door.floor && p.stair < 0 && polysBlockFoot(door.closed, p.x, p.y)) return false;
+      if (onFloor.some((p) => footInPolys(door.zone, p.x, p.y) || footInPolys(door.closed, p.x, p.y))) return false;
+      door.isOpen = false;
+    } else {
+      // Спершу відчиняємо «умовно» і шукаємо місце для кожного, хто в зоні чи під стулкою. Не знайшлось комусь — скасовуємо.
+      door.isOpen = true;
+      const moves: { p: Player; x: number; y: number }[] = [];
+      for (const p of onFloor) {
+        if (!footInPolys(door.zone, p.x, p.y) && !footInPolys(door.open, p.x, p.y)) continue;
+        const spot = this.findFreeSpot(door, p.x, p.y);
+        if (!spot) { door.isOpen = false; return false; }
+        moves.push({ p, ...spot });
       }
+      for (const { p, x, y } of moves) { p.x = x; p.y = y; p.goodX = x; p.goodY = y; p.goodFloor = door.floor; }
     }
-    door.isOpen = open;
-    door.lastToggleAt = now;
-    if (open) this.nudgeOut(door);
     this.onDoorsChanged?.();
     return true;
   }
 
   /**
-   * Відсуває всіх, хто опинився під відчиненою стулкою, до найближчої вільної точки (до DOOR_NUDGE_MAX px).
-   * Шлях не має йти крізь стіни (стулку, з-під якої виходимо, не враховуємо): інакше гравця відкинуло б на той бік стіни.
-   * Якщо чистого шляху нема — беремо найближчу вільну точку, щоб ніхто не лишився всередині стулки.
+   * Найближча до (x, y) вільна точка поза зоною дверей (кільцями від гравця, до DOOR_PUSH_MAX px); у кільці перевага тій,
+   * що лежить «назад» — від центру дверей. Вільна = не стіна, не колізія, не стулка і не зона. Нема такої — null.
    */
-  private nudgeOut(door: Door): void {
-    const floor = door.floor;
-    for (const p of this.players.values()) {
-      if (p.floor !== floor || p.stair >= 0 || !polysBlockFoot(door.open, p.x, p.y)) continue;
-      let best: { x: number; y: number } | null = null;
-      let fallback: { x: number; y: number } | null = null;
-      for (let r = 1; r <= DOOR_NUDGE_MAX && !best; r++) {
-        for (let k = 0; k < 32; k++) {
-          const a = (k / 32) * Math.PI * 2;
-          const nx = p.x + Math.cos(a) * r, ny = p.y + Math.sin(a) * r * ISO_Y_SCALE; // ізометрія: по y удвічі коротше
-          if (isBlocked(this.map, nx, ny, floor)) continue;
-          if (segmentFree(this.map, p.x, p.y, nx, ny, floor, door)) { best = { x: nx, y: ny }; break; }
-          fallback ??= { x: nx, y: ny };
-        }
+  private findFreeSpot(door: Door, x: number, y: number): { x: number; y: number } | null {
+    let ax = x - door.cx, ay = (y - door.cy) * 2;
+    const al = Math.hypot(ax, ay);
+    if (al < 1e-6) { ax = 0; ay = 1; } else { ax /= al; ay /= al; }
+    const STEPS = 32;
+    for (let r = 2; r <= DOOR_PUSH_MAX; r += 2) {
+      let best: { x: number; y: number } | null = null, bestDot = -Infinity;
+      for (let i = 0; i < STEPS; i++) {
+        const c = Math.cos((i / STEPS) * Math.PI * 2), s = Math.sin((i / STEPS) * Math.PI * 2);
+        const nx = x + c * r, ny = y + s * r * 0.5; // ізометрія: по y вдвічі коротше
+        if (isBlocked(this.map, nx, ny, door.floor) || footInPolys(door.zone, nx, ny)) continue;
+        const dot = c * ax + s * ay;
+        if (dot > bestDot) { bestDot = dot; best = { x: nx, y: ny }; }
       }
-      const to = best ?? fallback;
-      if (!to) continue; // нікуди відсунути — далі спрацює unstuck у русі
-      p.x = to.x; p.y = to.y;
-      p.goodX = to.x; p.goodY = to.y; p.goodFloor = floor;
+      if (best) return best;
     }
+    return null;
   }
 
   /** Один ігровий тік: рухаємо всіх гравців. Викликається з GameLoop. */
