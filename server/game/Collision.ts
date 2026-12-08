@@ -1,85 +1,33 @@
 // ============================================================================
 // server/game/Collision.ts
-// Перевірка: чи можна гравцю стояти в точці (x, y).
-// "Ноги" персонажа — маленький еліпс (в ізометрії коло виглядає еліпсом).
+// Запитання «чи можна стояти в цій точці». Усю геометрію (еліпс ніг, багатокутники, кадри дверей) рахує core/movement.js;
+// тут лише межі світу й поточний стан дверей.
 // ============================================================================
-import { FOOT_RADIUS_X, FOOT_RADIUS_Y } from "../../shared/constants.js";
-import type { Door, GameMap, Poly } from "../map/MapLoader.js";
+import { TWMove, type CoreCollision } from "../../shared/core.js";
+import type { Door, GameMap } from "../map/MapLoader.js";
 
-/** Чи лежить точка всередині багатокутника (алгоритм променя). */
-export function pointInPoly(px: number, py: number, poly: Poly): boolean {
-  if (px < poly.minX || px > poly.maxX || py < poly.minY || py > poly.maxY) return false;
-  const p = poly.pts;
-  let inside = false;
-  for (let i = 0, j = p.length - 2; i < p.length; j = i, i += 2) {
-    const xi = p[i]!, yi = p[i + 1]!, xj = p[j]!, yj = p[j + 1]!;
-    if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) inside = !inside;
-  }
-  return inside;
+/** Колізії, що діють на поверсі зараз: суцільні + кадри дверей у їхньому поточному стані. */
+export function collidersOn(map: GameMap, floor: number): CoreCollision[] {
+  return TWMove.colliders(map.index, floor, map.frameOf);
 }
 
-/** 8 контрольних точок по краю "ніг" + центр. */
-const FOOT_SAMPLES: [number, number][] = [
-  [0, 0],
-  [FOOT_RADIUS_X, 0], [-FOOT_RADIUS_X, 0],
-  [0, FOOT_RADIUS_Y], [0, -FOOT_RADIUS_Y],
-  [FOOT_RADIUS_X * 0.7, FOOT_RADIUS_Y * 0.7], [-FOOT_RADIUS_X * 0.7, FOOT_RADIUS_Y * 0.7],
-  [FOOT_RADIUS_X * 0.7, -FOOT_RADIUS_Y * 0.7], [-FOOT_RADIUS_X * 0.7, -FOOT_RADIUS_Y * 0.7],
-];
-
-/** Чи потрапляють «ноги» персонажа, що стоїть у (x, y), у багатокутник. */
-export function polyBlocksFoot(poly: Poly, x: number, y: number): boolean {
-  if (x + FOOT_RADIUS_X < poly.minX || x - FOOT_RADIUS_X > poly.maxX) return false;
-  if (y + FOOT_RADIUS_Y < poly.minY || y - FOOT_RADIUS_Y > poly.maxY) return false;
-  for (const [dx, dy] of FOOT_SAMPLES) if (pointInPoly(x + dx, y + dy, poly)) return true;
-  return false;
-}
-
-/** Чи потрапляють «ноги» у (x, y) хоч в один з багатокутників. */
-export function footInPolys(polys: Poly[], x: number, y: number): boolean {
-  for (const p of polys) if (polyBlocksFoot(p, x, y)) return true;
-  return false;
+/** Чи потрапляють «ноги» у (x, y) хоч в одну з фігур (еліпс ніг — із ядра). */
+export function footInShapes(shapes: CoreCollision[], x: number, y: number): boolean {
+  return shapes.length > 0 && TWMove.blockedAt(shapes, x, y);
 }
 
 /** Двері блокують «ноги» своїм поточним кадром (закриті — кадр 1, відчинені — кадр 2). */
 export function doorBlocksFoot(d: Door, x: number, y: number): boolean {
-  return footInPolys(d.isOpen ? d.open : d.closed, x, y);
+  return footInShapes(d.isOpen ? d.open : d.closed, x, y);
 }
 
-/** true — в цій точці на цьому поверсі стояти НЕ можна (перешкода поверху floor, двері в поточному стані або вихід за межі світу). */
-export function isBlocked(map: GameMap, x: number, y: number, floor = 1): boolean {
+/** Чи вийшла точка за межі світу. */
+export function outOfBounds(map: GameMap, x: number, y: number): boolean {
   const b = map.bounds;
-  if (x < b.minX || x > b.maxX || y < b.minY || y > b.maxY) return true;
-  if (floor >= 2 && !onFloorMask(map, floor, x, y)) return true;
-  for (const poly of map.byFloor.get(floor) ?? []) {
-    // Швидка відсічка по габариту (з запасом на розмір ніг)
-    if (x + FOOT_RADIUS_X < poly.minX || x - FOOT_RADIUS_X > poly.maxX) continue;
-    if (y + FOOT_RADIUS_Y < poly.minY || y - FOOT_RADIUS_Y > poly.maxY) continue;
-    for (const [dx, dy] of FOOT_SAMPLES) {
-      if (pointInPoly(x + dx, y + dy, poly)) return true;
-    }
-  }
-  // Двері: діє колізія їхнього поточного кадру (закриті або відчинені).
-  for (const d of map.doorsByFloor.get(floor) ?? []) {
-    if (doorBlocksFoot(d, x, y)) return true;
-  }
-  return false;
+  return x < b.minX || x > b.maxX || y < b.minY || y > b.maxY;
 }
 
-/** Запас маски підлоги (px): ноги можуть трохи виступати за видимий край плити. */
-const MASK_PAD_X = 8;
-const MASK_PAD_Y = 4;
-
-/**
- * Чи є під точкою підлога поверху floor. Якщо для цього поверху в карті немає жодного плоского тайла підлоги
- * (стара карта) — вважаємо, що скрізь можна (як було раніше).
- */
-export function onFloorMask(map: GameMap, floor: number, x: number, y: number): boolean {
-  let any = false;
-  for (const t of map.floorMask) {
-    if (t.floor !== floor) continue;
-    any = true;
-    if (Math.abs(x - t.cx) / (t.hw + MASK_PAD_X) + Math.abs(y - t.cy) / (t.hh + MASK_PAD_Y) <= 1) return true;
-  }
-  return !any;
+/** true — в цій точці на цьому поверсі стояти НЕ можна (колізія поверху floor, двері в поточному стані або вихід за межі світу). */
+export function isBlocked(map: GameMap, x: number, y: number, floor = 1): boolean {
+  return outOfBounds(map, x, y) || TWMove.blockedAt(collidersOn(map, floor), x, y);
 }

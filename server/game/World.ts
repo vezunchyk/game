@@ -6,7 +6,7 @@ import { DOOR_PUSH_MAX, DOOR_REACH } from "../../shared/constants.js";
 import type { MsgDoors, MsgSnapshot, PlayerState } from "../../shared/protocol.js";
 import { config } from "../config.js";
 import type { Door, GameMap } from "../map/MapLoader.js";
-import { footInPolys, isBlocked } from "./Collision.js";
+import { footInShapes, isBlocked } from "./Collision.js";
 import { stepPlayer } from "./Movement.js";
 import { Player } from "./Player.js";
 
@@ -69,23 +69,23 @@ export class World {
   setDoor(player: Player, id: string, open: boolean): boolean {
     const door = this.map.doorsById.get(id);
     if (!door || door.isOpen === open) return false;
-    if (player.floor !== door.floor || player.stair >= 0) return false;
+    if (player.floor !== door.floor) return false;
     if (Math.hypot(player.x - door.cx, (player.y - door.cy) * 2) > DOOR_REACH) return false;
     const onFloor = [...this.players.values()].filter((p) => p.floor === door.floor);
     if (!open) {
-      if (onFloor.some((p) => footInPolys(door.zone, p.x, p.y) || footInPolys(door.closed, p.x, p.y))) return false;
+      if (onFloor.some((p) => footInShapes(door.zone, p.x, p.y) || footInShapes(door.closed, p.x, p.y))) return false;
       door.isOpen = false;
     } else {
       // Спершу відчиняємо «умовно» і шукаємо місце для кожного, хто в зоні чи під стулкою. Не знайшлось комусь — скасовуємо.
       door.isOpen = true;
       const moves: { p: Player; x: number; y: number }[] = [];
       for (const p of onFloor) {
-        if (!footInPolys(door.zone, p.x, p.y) && !footInPolys(door.open, p.x, p.y)) continue;
+        if (!footInShapes(door.zone, p.x, p.y) && !footInShapes(door.open, p.x, p.y)) continue;
         const spot = this.findFreeSpot(door, p.x, p.y);
         if (!spot) { door.isOpen = false; return false; }
         moves.push({ p, ...spot });
       }
-      for (const { p, x, y } of moves) { p.x = x; p.y = y; p.goodX = x; p.goodY = y; p.goodFloor = door.floor; }
+      for (const { p, x, y } of moves) { p.x = x; p.y = y; }
     }
     this.onDoorsChanged?.();
     return true;
@@ -105,7 +105,7 @@ export class World {
       for (let i = 0; i < STEPS; i++) {
         const c = Math.cos((i / STEPS) * Math.PI * 2), s = Math.sin((i / STEPS) * Math.PI * 2);
         const nx = x + c * r, ny = y + s * r * 0.5; // ізометрія: по y вдвічі коротше
-        if (isBlocked(this.map, nx, ny, door.floor) || footInPolys(door.zone, nx, ny)) continue;
+        if (isBlocked(this.map, nx, ny, door.floor) || footInShapes(door.zone, nx, ny)) continue;
         const dot = c * ax + s * ay;
         if (dot > bestDot) { bestDot = dot; best = { x: nx, y: ny }; }
       }
@@ -134,7 +134,6 @@ export class World {
         floor: p.floor,
         dir: p.dir,
         mv: p.moving,
-        st: p.stair >= 0 ? this.map.stairs[p.stair]!.high : 0,
       });
     }
     return { t: "snap", tick: this.tick, players };

@@ -11,7 +11,7 @@ import { loadMap } from "./map/MapLoader.js";
 import { GameServer } from "./network/GameServer.js";
 
 const map = loadMap(config.serverMapPath);
-console.log(`[map] ${map.name}: ${map.collisions.length} колізій, спавнів: ${map.spawns.length}`);
+console.log(`[map] ${map.name}: ${map.stats.solids} колізій, ${map.stats.transitions} зон переходів між поверхами, спавнів: ${map.spawns.length}`);
 
 const openedDoors = loadDoorState(map, config.doorsStatePath);
 console.log(`[doors] дверей у карті: ${map.doors.length}, відчинених зі збереженого стану: ${openedDoors}`);

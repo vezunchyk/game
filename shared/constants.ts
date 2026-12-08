@@ -5,7 +5,7 @@
 // ============================================================================
 
 /** Версія протоколу. Якщо клієнт і сервер не збігаються — сервер відмовить. */
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 /** Скільки разів на секунду сервер рахує світ (ігрових тіків). */
 export const TICK_RATE = 20;
@@ -18,10 +18,6 @@ export const PLAYER_SPEED = 90;
 export const ISO_Y_SCALE = 0.5;
 /** Мертва зона джойстика: менший нахил вважається "стою". */
 export const INPUT_DEADZONE = 0.15;
-
-/** Розмір "ніг" персонажа для колізій (півосі еліпса, екранні пікселі). */
-export const FOOT_RADIUS_X = 6;
-export const FOOT_RADIUS_Y = 3;
 
 /** Розмір одного кадру спрайт-листа і кількість кадрів ходьби в рядку. */
 export const SPRITE_W = 48;

@@ -9,7 +9,7 @@
     "start": "node dist/server.js",
     "dev": "npm run build && npm start",
     "typecheck": "tsc --noEmit",
-    "test": "node scripts/run-tests.mjs",
+    "test": "node scripts/run-tests.mjs && node core/tests/core.test.js",
     "build-map": "node scripts/build-map.mjs"
   },
   "dependencies": {
