@@ -72,7 +72,7 @@ const MASK_PAD_Y = 4;
 
 /**
  * Чи є під точкою підлога рівня level. Маска діє лише на рівнях, де є плити поверхів групи 2+ (вулиця і 1-й поверх
- * її не мають — там скрізь можна, обмежують лише колізії). Зона переходу цього рівня (сходи) — теж «підлога»:
+ * її не мають — там скрізь можна, обмежують лише колізії). Зони переходу цього рівня та на цей рівень (сходи) — теж «підлога»: без другої не зійти вниз,
  * інакше, піднявшись сходами, гравець опинився б поза плитою.
  */
 export function onFloorMask(map: GameMap, level: number, x: number, y: number): boolean {
@@ -83,6 +83,6 @@ export function onFloorMask(map: GameMap, level: number, x: number, y: number): 
     if (Math.abs(x - t.cx) / (t.hw + MASK_PAD_X) + Math.abs(y - t.cy) / (t.hh + MASK_PAD_Y) <= 1) return true;
   }
   if (!any) return true;
-  for (const z of map.transitions) if (z.level === level && pointInPoly(x, y, z)) return true;
+  for (const z of map.transitions) if ((z.level === level || z.toLevel === level) && pointInPoly(x, y, z)) return true;
   return false;
 }
