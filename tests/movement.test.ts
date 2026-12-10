@@ -1,80 +1,109 @@
-// Тести руху: швидкість, діагоналі, захист від читів (сервер) + стіни, сходи і застрягання (ядро core/movement.js).
+// Тести логіки руху: швидкість, діагоналі, стіни, захист від читів, колізії за рівнем, переходи між рівнями як у редакторі.
 import assert from "node:assert/strict";
 import { PLAYER_SPEED, TICK_RATE } from "../shared/constants.js";
-import type { CoreCollision } from "../shared/core.js";
+import { stepPlayer, sanitizeInput, dirFromVector } from "../server/game/Movement.js";
 import { isBlocked } from "../server/game/Collision.js";
-import { dirFromVector, sanitizeInput, stepPlayer } from "../server/game/Movement.js";
 import { Player } from "../server/game/Player.js";
-import { buildMap, type GameMap } from "../server/map/MapLoader.js";
+import type { GameMap, Poly, Transition } from "../server/map/MapLoader.js";
+import { updateLevel } from "../server/game/Movement.js";
+import "../shared/sort.js";
+import "../shared/game-core.js";
 
-const pts = (a: [number, number][]) => a.map(([x, y]) => ({ x, y }));
-const solid = (floor: number, x0: number, y0: number, x1: number, y1: number): CoreCollision =>
-  ({ shape: "poly", type: "solid", onFloor: floor, pts: pts([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) });
-let zoneN = 0;
-const zone = (floor: number, to: number, x0: number, y0: number, x1: number, y1: number): CoreCollision =>
-  ({ id: "z" + ++zoneN, shape: "poly", type: "floorTransition", onFloor: floor, fromFloor: floor, toFloor: to, pts: pts([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) });
-export const mapOf = (collisions: CoreCollision[] = [], b = 5000): GameMap =>
-  buildMap({ name: "t", bounds: { minX: -b, minY: -b, maxX: b, maxY: b }, collisions });
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const G = (globalThis as any).GameCore;
+/** Прямокутник як багатокутник рівня level. */
+const rect = (level: number, x0: number, y0: number, x1: number, y1: number): Poly =>
+  ({ level, pts: [x0, y0, x1, y0, x1, y1, x0, y1], minX: x0, minY: y0, maxX: x1, maxY: y1 });
 
-const run1s = (p: Player, map: GameMap, ix: number, iy: number, ticks = TICK_RATE) => {
+const openMap: GameMap = { name: "open", bounds: { minX: -5000, minY: -5000, maxX: 5000, maxY: 5000 }, collisions: [], byLevel: new Map(), transitions: [], floorMask: [], spawns: [], doors: [], doorsById: new Map(), doorsByLevel: new Map() };
+
+/** Симулює 1 секунду руху з наміром (ix, iy), повертає зсув НА ЕКРАНІ (швидкість однакова в усіх напрямках). */
+function worldDistanceIn1s(ix: number, iy: number, map = openMap): number {
+  const p = new Player(1, "t", 0, 0);
   const s = sanitizeInput(ix, iy);
-  p.inputX = s.x; p.inputY = s.y;
-  for (let i = 0; i < ticks; i++) { p.inputAt = Date.now(); stepPlayer(p, map, Date.now(), 600); }
-};
+  p.inputX = s.x; p.inputY = s.y; p.inputAt = Date.now();
+  for (let i = 0; i < TICK_RATE; i++) { p.inputAt = Date.now(); stepPlayer(p, map, Date.now(), 600); }
+  return Math.hypot(p.x, p.y);
+}
 
 export function run(): void {
-  const open = mapOf();
   // 1. Швидкість однакова в усіх 16 напрямках (немає "подвійної" діагоналі)
   for (let a = 0; a < 16; a++) {
-    const ang = (a / 16) * Math.PI * 2, p = new Player(1, "t", 0, 0);
-    run1s(p, open, Math.cos(ang), Math.sin(ang));
-    const d = Math.hypot(p.x, p.y);
+    const ang = (a / 16) * Math.PI * 2;
+    const d = worldDistanceIn1s(Math.cos(ang), Math.sin(ang));
     assert.ok(Math.abs(d - PLAYER_SPEED) < 1, `напрямок ${a}: пройдено ${d.toFixed(2)}, очікувалось ${PLAYER_SPEED}`);
   }
-  // 2. Читерський вектор обрізається; сміття = стоїмо; половина нахилу = половина швидкості
-  const c = new Player(1, "t", 0, 0); run1s(c, open, 1000, 1000);
-  assert.ok(Math.abs(Math.hypot(c.x, c.y) - PLAYER_SPEED) < 1, "читерський вектор");
+  // 2. Читерський вектор (1000, 1000) обрізається до довжини 1
+  const cheat = worldDistanceIn1s(1000, 1000);
+  assert.ok(Math.abs(cheat - PLAYER_SPEED) < 1, `читерський вектор дав ${cheat}`);
+  // 3. Сміття (NaN, Infinity, рядки) = стоїмо
   assert.deepEqual(sanitizeInput(NaN, Infinity), { x: 0, y: 0 });
   assert.deepEqual(sanitizeInput("5", {}), { x: 0, y: 0 });
-  const h = new Player(1, "t", 0, 0); run1s(h, open, 0.5, 0);
-  assert.ok(Math.abs(h.x - PLAYER_SPEED * 0.5) < 1, `половина нахилу: ${h.x}`);
-  // 3. Стіна (колізія з редактора) зупиняє на повній швидкості; з колізіями ядро округлює до пікселя, але слабкий нахил не губиться
-  const wallMap = mapOf([solid(1, 60, -80, 64, 80)]);
-  const p = new Player(1, "t", 0, 0); run1s(p, wallMap, 1, 0, 200);
-  assert.ok(p.x < 60, `пройшов крізь стіну, x=${p.x}`);
-  assert.ok(!isBlocked(wallMap, p.x, p.y, 1), "гравець застряг у стіні");
-  const t = new Player(1, "t", -200, 0); run1s(t, wallMap, 1, 0.15, TICK_RATE);
-  assert.ok(t.y > 5, `слабкий нахил у колізіях не мав губитись: y=${t.y}`);
-  // 4. Слизгання вздовж стіни: тиснемо в діагональ — по стіні йдемо
-  const sl = new Player(1, "t", 40, 0); run1s(sl, wallMap, 1, 1, 20);
-  assert.ok(sl.y > 20, `не ковзає вздовж стіни: y=${sl.y}`);
-  // 5. Межі світу
-  const tiny = mapOf([], 10); const q = new Player(2, "t", 0, 0); run1s(q, tiny, 1, 1, 100);
+  // 4. Слабкий нахил джойстика повільніший (аналог), але не швидший
+  const half = worldDistanceIn1s(0.5, 0);
+  assert.ok(Math.abs(half - PLAYER_SPEED * 0.5) < 1, `половина нахилу: ${half}`);
+  // 5. Стіна зупиняє, і "прошити" її на повній швидкості не можна
+  const wallPoly = rect(1, 40, -50, 44, 50);
+  const wall: GameMap = { ...openMap, collisions: [wallPoly], byLevel: new Map([[1, [wallPoly]]]) };
+  const p = new Player(1, "t", 0, 0);
+  p.inputX = 1; p.inputY = 0;
+  for (let i = 0; i < 200; i++) { p.inputAt = Date.now(); stepPlayer(p, wall, Date.now(), 600); }
+  assert.ok(p.x < 40, `пройшов крізь стіну, x=${p.x}`);
+  assert.ok(!isBlocked(wall, p.x, p.y, 1), "гравець застряг у стіні");
+  // 5б. Колізія діє лише на своєму рівні: гравець рівня 2 іде крізь стіну рівня 1
+  const ghost = new Player(7, "t", 0, 0); ghost.level = 2; ghost.goodLevel = 2; ghost.inputX = 1; ghost.inputY = 0;
+  for (let i = 0; i < 40; i++) { ghost.inputAt = Date.now(); stepPlayer(ghost, wall, Date.now(), 600); }
+  assert.ok(ghost.x > 44, `колізія рівня 1 зупинила гравця рівня 2, x=${ghost.x}`);
+  // 6. Вихід за межі світу заборонений
+  const tiny: GameMap = { ...openMap, bounds: { minX: -10, minY: -10, maxX: 10, maxY: 10 } };
+  const q = new Player(2, "t", 0, 0); q.inputX = 1; q.inputY = 1;
+  for (let i = 0; i < 100; i++) { q.inputAt = Date.now(); stepPlayer(q, tiny, Date.now(), 600); }
   assert.ok(q.x <= 10 && q.y <= 10, "вийшов за межі");
-  // 6. Таймаут input
-  const r = new Player(3, "t", 0, 0); r.inputX = 1; r.inputAt = Date.now() - 5000; stepPlayer(r, open, Date.now(), 600);
+  // 7. Таймаут input: джойстик "завис" — гравець зупиняється
+  const r = new Player(3, "t", 0, 0); r.inputX = 1; r.inputAt = Date.now() - 5000;
+  stepPlayer(r, openMap, Date.now(), 600);
   assert.equal(r.x, 0);
-  // 7. Напрямки
-  assert.equal(dirFromVector(0, 1), 0); assert.equal(dirFromVector(1, 0), 2); assert.equal(dirFromVector(0, -1), 4); assert.equal(dirFromVector(-1, 0), 6);
-
-  // 8. Поверхи: дві зони, що торкаються (знизу — «на поверх 2», зверху — «на поверх 1»). Увійшов у верхню зону зі своєї — поверх змінився;
-  //    колізія поверху 2 діє лише на ньому, колізія поверху 1 — лише на ньому.
-  const st = mapOf([zone(1, 2, -20, -10, 20, 10), zone(2, 1, -20, -50, 20, -10), solid(1, -200, -30, 200, -25), solid(2, -200, -90, 200, -85)]);
-  const u = new Player(4, "t", 0, 5);
-  run1s(u, st, 0, -1, 50);
-  assert.equal(u.floor, 2, "піднявся на поверх 2");
-  assert.ok(u.y < -30, `колізія поверху 1 не має діяти на поверсі 2, y=${u.y}`);
-  assert.ok(u.y > -90, `колізія поверху 2 зупиняє на поверсі 2, y=${u.y}`);
-  const back = new Player(5, "t", 0, -60); back.floor = 2; run1s(back, st, 0, 1, 60);
-  assert.equal(back.floor, 1, "спустився на поверх 1");
-  // Повз зону збоку — поверх не міняється
-  const side = new Player(6, "t", 100, 0); run1s(side, st, -1, 0, 20);
-  assert.equal(side.floor, 1);
-
-  // 9. Застряг ВСЕРЕДИНІ колізії — ядро дає вийти (раніше назавжди застрягав)
-  const blobMap = mapOf([solid(1, -30, -30, 30, 30)]);
-  const e = new Player(7, "t", 5, 3);
-  run1s(e, blobMap, 1, 0, 40);
+  // 8. Напрямки
+  assert.equal(dirFromVector(0, 1), 0); // S
+  assert.equal(dirFromVector(1, 0), 2); // E
+  assert.equal(dirFromVector(0, -1), 4); // N
+  assert.equal(dirFromVector(-1, 0), 6); // W
+  // 9. Переходи між рівнями — як у редакторі: пара зон «1 -> 2» (A) і впритик «2 -> 1» (B).
+  //    Шлях гравця проганяємо і через сервер (updateLevel), і через GameCore редактора — рівні мають збігатися на кожному кроці.
+  const zA: Transition = { ...rect(1, -20, -40, 20, 0), id: "A", toLevel: 2 };
+  const zB: Transition = { ...rect(2, -20, -80, 20, -40), id: "B", toLevel: 1 };
+  const zMap: GameMap = { ...openMap, transitions: [zA, zB] };
+  const W = G.makeWorld({ layers: [], tiles: {}, placements: [], collisions: [
+    { id: "A", shape: "poly", type: "floorTransition", level: 1, toLevel: 2, pts: [{ x: -20, y: -40 }, { x: 20, y: -40 }, { x: 20, y: 0 }, { x: -20, y: 0 }] },
+    { id: "B", shape: "poly", type: "floorTransition", level: 2, toLevel: 1, pts: [{ x: -20, y: -80 }, { x: 20, y: -80 }, { x: 20, y: -40 }, { x: -20, y: -40 }] },
+  ] }, {});
+  const path: [number, number][] = [];
+  for (let y = 20; y >= -120; y -= 3) path.push([0, y]);          // вгору крізь обидві зони
+  for (let y = -120; y <= 20; y += 3) path.push([0, y]);          // і назад униз
+  for (let y = -10; y >= -60; y -= 3) path.push([30 + 0 * y, y]); // збоку, поза зонами
+  for (let x = 30; x >= 0; x -= 3) path.push([x, -60]);           // зайти в B збоку
+  for (let y = -60; y <= 20; y += 3) path.push([0, y]);
+  const srv = new Player(8, "t", 0, 20);
+  const ed = { x: 0, y: 20, level: 1, zone: null as string | null };
+  const levels: number[] = [];
+  for (const [x, y] of path) {
+    srv.x = x; srv.y = y; updateLevel(srv, zMap);
+    ed.x = x; ed.y = y; G.updateLevelByZones(W, ed);
+    assert.equal(srv.level, ed.level, `рівень у точці ${x},${y}: сервер ${srv.level}, редактор ${ed.level}`);
+    levels.push(srv.level);
+  }
+  assert.ok(levels.includes(2) && levels[levels.length - 1] === 1, "піднявся на рівень 2 і спустився на 1");
+  // 10. Маска підлоги: на рівні з плитами — лише на плитах і в зоні переходу свого рівня; на рівні без плит — скрізь
+  const masked: GameMap = { ...zMap, floorMask: [{ level: 2, cx: 0, cy: -150, hw: 64, hh: 16.5 }] };
+  assert.ok(!isBlocked(masked, 0, -150, 2), "на плиті рівня 2 можна");
+  assert.ok(!isBlocked(masked, 0, -60, 2), "у зоні переходу рівня 2 (верх сходів) можна");
+  assert.ok(isBlocked(masked, 300, 300, 2), "поза плитою рівня 2 не можна");
+  assert.ok(!isBlocked(masked, 300, 300, 1), "рівень 1 без плит — можна скрізь");
+  // 11. Застряг ВСЕРЕДИНІ колізії — його виштовхує на вільне місце (раніше назавжди застрягав)
+  const blob = rect(1, -30, -30, 30, 30);
+  const blobMap: GameMap = { ...openMap, collisions: [blob], byLevel: new Map([[1, [blob]]]) };
+  const e = new Player(6, "t", 5, 3);
+  stepPlayer(e, blobMap, Date.now(), 600); // навіть без руху
   assert.ok(!isBlocked(blobMap, e.x, e.y, 1), `лишився в колізії: ${e.x},${e.y}`);
   console.log("movement: OK");
 }

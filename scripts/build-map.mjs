@@ -1,26 +1,25 @@
 // ============================================================================
 // scripts/build-map.mjs
-// Експорт TileWeaver (.json) -> файли гри. Порядок малювання, позиціювання і рух рахує ЯДРО (core/), тому тут лише
-// підготовка даних у тому вигляді, який ядро чекає (див. core/README.md, «Контракт даних»):
-//   public/assets/map.json          — для КЛІЄНТА: project (тайли з розмірами картинок, папки з тегами), розміщення, двері
-//   public/assets/tiles/*.png       — картинки тайлів (замість base64 у json)
-//   data/server-map.json            — для СЕРВЕРА: колізії й зони переходів у форматі редактора, колізії кадрів дверей, зони дверей, спавни
-//   public/assets/debug-collisions.json — лише для ?debug
+// Перетворює експорт TileWeaver (v6+, «рівні шарів») на файли гри:
+//   data/server-map.json        — для СЕРВЕРА: межі, колізії, переходи, маска підлоги, спавни, двері (усе з РІВНЯМИ)
+//   public/assets/map.json      — для КЛІЄНТА (format 9): тайли й розміщення, УЖЕ відсортовані в порядку малювання
+//   public/assets/tiles/*.png   — картинки тайлів (замість base64 у json)
 // Запуск:  npm run build-map -- шлях/до/tileweaver_Map.json
 //
-// Єдине, що збірка додає від себе: автоколізія стін/огорожі/стовпів за видом папки (map-src/folder-kinds.json) —
-// вона лише додається до списку колізій редактора, а рухом після цього керує тільки core/movement.js.
+// Гра — дзеркало редактора. Геометрію тайла (якір, pivot, кадри), клас за тегом, рівень і порядок малювання рахує
+// НЕ ця збірка, а дослівні копії файлів редактора: shared/sort.js і shared/game-core.js. Свої правила тут не писати.
+// Порядок: рівень шару -> клас (тег) -> y якоря -> позиція шару -> номер (див. shared/sort.js).
 // ============================================================================
 import fs from "node:fs";
 import path from "node:path";
-import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import "../shared/sort.js";       // ставить globalThis.SortRules
+import "../shared/game-core.js";  // ставить globalThis.GameCore
 import { decodePng, axisFromPicture, groundPoint, bottomHalfAxes } from "./lib/png.mjs";
 import { wallBands, pillarPoly } from "./lib/autocollide.mjs";
 import { classifyTile } from "./lib/folder-kinds.mjs";
 
-const require = createRequire(import.meta.url);
-const TWGeometry = require("../core/geometry.js");
+const G = globalThis.GameCore, S = globalThis.SortRules;
 
 const src = process.argv[2];
 if (!src) {
@@ -29,118 +28,40 @@ if (!src) {
 }
 const raw = JSON.parse(fs.readFileSync(src, "utf8"));
 
+// Старий експорт (до рівнів шарів) не підтримується: жодної міграції, файли гри не змінюються.
+if (!(Number(raw.version) >= 6) || !Array.isArray(raw.layers) || !raw.layers.length) {
+  console.error(`\nПОМИЛКА: експорт старий (версія ${raw.version ?? "?"}, потрібна 6+ з рівнями шарів). Перезбережи карту з нового редактора TileWeaver і експортуй ще раз.\nКарту НЕ збудовано, старі файли гри не змінено.`);
+  process.exit(1);
+}
+
 const OUT_TILES = "public/assets/tiles";
 fs.mkdirSync("data", { recursive: true });
-const pngOut = []; // файли пишемо ЛИШЕ в кінці й лише якщо перевірки пройшли
-const errors = [], warnings = [];
+// Файли пишемо ЛИШЕ в кінці й лише якщо перевірки пройшли — щоб помилка в карті не лишила гру з порожніми картинками.
+const pngOut = [];
 
-const grid = { gridType: raw.gridType, cellSize: raw.cellSize || 64 };
-const FLOOR_H = raw.floorH > 0 ? raw.floorH : 64;
+/** Читає ширину/висоту PNG з його заголовка (без бібліотек). */
+function pngSize(buf) {
+  return { w: buf.readUInt32BE(16), h: buf.readUInt32BE(20) };
+}
+
+/** Форма колізії редактора (poly / rect / circle) -> багатокутник [[x, y], ...]. */
+function shapePts(c) {
+  if (c.shape === "poly") return Array.isArray(c.pts) && c.pts.length >= 3 ? c.pts.map((q) => [q.x, q.y]) : null;
+  if (c.shape === "rect") {
+    const x0 = Math.min(c.x0, c.x1), x1 = Math.max(c.x0, c.x1), y0 = Math.min(c.y0, c.y1), y1 = Math.max(c.y0, c.y1);
+    return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+  }
+  if (c.shape === "circle") {
+    const n = 16, pts = [];
+    for (let i = 0; i < n; i++) { const a = (i / n) * Math.PI * 2; pts.push([c.x + Math.cos(a) * c.r, c.y + Math.sin(a) * c.r]); }
+    return pts;
+  }
+  return null;
+}
+const levelOfColl = (c) => (Number.isFinite(c.level) ? c.level : 0);
+
+// --- Двері: колізії кадрів і зони беруться З РЕДАКТОРА (frameCollisions, areas), гра нічого сама не малює -------------
 const DOOR_ZONE_NAME = "двері"; // назва області (areas) в редакторі, що є зоною дверей
-const DOOR_TAG = "двері"; // тег (на розміщенні, тайлі чи папці), що робить тайл дверима: 2 кадри, 1 — закриті, 2 — відчинені
-const FLOOR_TAG = "підлога";
-const norm = (v) => (typeof v === "string" ? v.trim().toLowerCase() : "");
-
-const folderById = new Map((raw.tileFolders || []).map((f) => [f.id, f]));
-const floorOfPlacement = (p) => (p.isRoof ? 1000 : Number.isFinite(p.floor) && p.floor >= 1 ? Math.min(15, Math.floor(p.floor)) : 1);
-
-/** Теги тайла і всіх його папок вгору (власний тег першим). */
-function tileTags(t) {
-  const list = [t.tag];
-  for (let fid = t.folderId, n = 0; fid && folderById.has(fid) && n < 50; n++) { list.push(folderById.get(fid).tag); fid = folderById.get(fid).parentId; }
-  return list;
-}
-
-// --- 0. Старий експорт: поверхи 2+ збережені вже піднятими (y - H*(floor-1)) -------------------
-// Ядро чекає КЛІТИНКИ: тайл групи й колізії поверху N лежать у площині землі, а піднімає їх на H*(N-1) вже малювання.
-// Визначаємо за самою картою: ромби підлоги поверху 2 стоять на H вище за ромби поверху 1 (старий експорт) чи на тих самих місцях (новий).
-const median = (a) => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
-function detectLifted() {
-  if (process.env.LEGACY_LIFT === "1") return true;
-  if (process.env.LEGACY_LIFT === "0") return false;
-  const byGroup = new Map();
-  for (const p of raw.placements) {
-    const t = raw.tiles[p.tileId];
-    if (!t || !p.group || p.isRoof || !tileTags(t).concat([p.tag]).some((v) => norm(v) === FLOOR_TAG)) continue;
-    const f = floorOfPlacement(p);
-    if (f > 2) continue;
-    const g = byGroup.get(p.group) || byGroup.set(p.group, { 1: [], 2: [] }).get(p.group);
-    g[f].push(p.y);
-  }
-  let lifted = 0, flat = 0;
-  for (const g of byGroup.values()) {
-    if (!g[1].length || !g[2].length) continue;
-    const d = median(g[1]) - median(g[2]);
-    if (Math.abs(d - FLOOR_H) <= FLOOR_H * 0.25) lifted++;
-    else if (Math.abs(d) <= FLOOR_H * 0.25) flat++;
-  }
-  if (!lifted && !flat) return false;
-  return lifted > flat;
-}
-const LIFTED = detectLifted();
-/** Зсув Y (px), що переводить координати поверху N зі старого експорту в клітинки. */
-const unlift = (floor) => (LIFTED ? FLOOR_H * (Math.max(1, floor) - 1) : 0);
-if (LIFTED) warnings.push(`карта з ПІДНЯТИМИ поверхами (старий експорт): координати поверхів 2+ переведено в клітинки (+${FLOOR_H}·(поверх−1) по Y). Новий експорт редактора переводу не потребує.`);
-
-function shiftShape(c, dy) {
-  const o = { ...c };
-  if (Array.isArray(c.pts)) o.pts = c.pts.map((q) => ({ x: q.x, y: q.y + dy }));
-  if (c.shape === "rect") { o.y0 = c.y0 + dy; o.y1 = c.y1 + dy; }
-  if (c.shape === "circle") o.y = c.y + dy;
-  return o;
-}
-
-// --- 1. Тайли, які реально використані на карті ----------------------------
-const pngSize = (buf) => ({ w: buf.readUInt32BE(16), h: buf.readUInt32BE(20) });
-const kindsFile = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../map-src/folder-kinds.json");
-const cfg = JSON.parse(fs.readFileSync(kindsFile, "utf8"));
-const AXIS_NAME = ["невідомо", "L", "R"];
-
-const usedIds = new Set(raw.placements.map((p) => p.tileId));
-const tiles = {};   // ядро: тайл як у редакторі + w, h
-const auto = {};    // лише для автоколізії: вид, вісь, форма низу
-for (const id of usedIds) {
-  const t = raw.tiles[id];
-  if (!t) continue;
-  const buf = Buffer.from(t.dataURL.split(",")[1], "base64");
-  pngOut.push([id, buf]);
-  const { w, h } = pngSize(buf);
-  const ct = { w, h };
-  for (const k of ["pivotX", "pivotY", "anchor", "edgeAnchorT", "gridAnchor", "ancDx", "ancDy", "animFrames", "animFrameMs", "animLoop", "tag", "folderId"]) {
-    if (t[k] != null) ct[k] = t[k];
-  }
-  const pv0 = TWGeometry.tilePivot(t);
-  if (Array.isArray(t.frames) && t.frames.length) {
-    ct.frames = t.frames.map((fr) => ({ x: fr.x, w: fr.w, pivotX: Number.isFinite(fr.pivotX) ? fr.pivotX : pv0.x, pivotY: Number.isFinite(fr.pivotY) ? fr.pivotY : pv0.y }));
-  }
-  tiles[id] = ct;
-
-  // Вид, вісь і форма низу — тільки для автоколізії стін (див. map-src/folder-kinds.json).
-  const frames = t.animFrames ? Number(t.animFrames) : 1;
-  const info = classifyTile(t, folderById, cfg);
-  const label = `${id} «${t.name ?? ""}» (${[...info.chain].reverse().join("/") || "без папки"})`;
-  let kind = info.kind;
-  if (!kind) {
-    const msg = `тайл ${label} використаний на карті, але його папки немає в map-src/folder-kinds.json`;
-    if (cfg.strictKinds || process.env.STRICT_KINDS === "1") errors.push(msg);
-    else { kind = cfg.defaultKind || "prop"; warnings.push(`${msg} — взято вид «${kind}»`); }
-  }
-  const png = decodePng(buf);
-  const gp = groundPoint(png, w / frames) || { bx: w / frames / 2, by: h };
-  const pic = axisFromPicture(png, w / frames);
-  const byShade = info.shade ? cfg.axisByShade[info.shade] : 0;
-  const axis = pic || byShade || 0;
-  if (cfg.axisKinds.includes(kind)) {
-    if (pic && byShade && pic !== byShade) {
-      errors.push(`тайл ${label}: картинка має вісь ${AXIS_NAME[pic]}, а папка «${info.shade === "light" ? "Світлі" : "Темні"}» вимагає ${AXIS_NAME[byShade]} — тайл у не тій папці`);
-    } else if (!axis && !info.axisless) {
-      warnings.push(`тайл ${label}: не вдалося визначити вісь (і це не кут) — малюватиметься як кут`);
-    }
-  }
-  auto[id] = { kind, axis, gbx: gp.bx, gby: gp.by, ha: bottomHalfAxes(png, w / frames) };
-}
-
-// --- 2. Двері: колізії кадрів і зони беруть З РЕДАКТОРА -----------------------
 const polyCenter = (pts) => [pts.reduce((s, q) => s + q[0], 0) / pts.length, pts.reduce((s, q) => s + q[1], 0) / pts.length];
 function pointInPoly(x, y, pts) {
   let inside = false;
@@ -154,6 +75,7 @@ function segmentsCross(a, b, c, d) {
   const o = (p, q, r) => Math.sign((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]));
   return o(a, b, c) !== o(a, b, d) && o(c, d, a) !== o(c, d, b);
 }
+/** Чи перетинаються два багатокутники (вершина всередині іншого або перетин сторін). */
 function polysOverlap(a, b) {
   if (a.some(([x, y]) => pointInPoly(x, y, b)) || b.some(([x, y]) => pointInPoly(x, y, a))) return true;
   for (let i = 0; i < a.length; i++) for (let j = 0; j < b.length; j++) {
@@ -161,6 +83,7 @@ function polysOverlap(a, b) {
   }
   return false;
 }
+/** Опукла оболонка точок (для запасної зони, коли в редакторі зону не намальовано). */
 function convexHull(points) {
   const pts = [...new Map(points.map((q) => [q.join(","), q])).values()].sort((p, q) => p[0] - q[0] || p[1] - q[1]);
   if (pts.length < 3) return pts;
@@ -168,101 +91,203 @@ function convexHull(points) {
   const half = (list) => { const h = []; for (const q of list) { while (h.length >= 2 && cross(h[h.length - 2], h[h.length - 1], q) <= 0) h.pop(); h.push(q); } h.pop(); return h; };
   return [...half(pts), ...half([...pts].reverse())];
 }
-const frameCollByPlacement = new Map(); // placementId -> [кадр0: [полігон...], кадр1: [...]]
+// Колізії кадрів дверей: placementId -> [кадр0 (закриті): [багатокутник...], кадр1 (відчинені): [...]] — вже у світових координатах.
+const frameCollByPlacement = new Map();
 for (const c of raw.frameCollisions || []) {
-  if (c.shape !== "poly" || !c.placementId || !Number.isInteger(c.frame) || !Array.isArray(c.pts) || c.pts.length < 3) continue;
+  if (!c.placementId || !Number.isInteger(c.frame) || (c.type && c.type !== "solid")) continue;
+  const pts = shapePts(c);
+  if (!pts) continue;
   if (!frameCollByPlacement.has(c.placementId)) frameCollByPlacement.set(c.placementId, []);
   const byFrame = frameCollByPlacement.get(c.placementId);
-  (byFrame[c.frame] ||= []).push(c.pts.map((q) => [q.x, q.y]));
+  (byFrame[c.frame] ||= []).push(pts);
 }
 const doorZones = (raw.areas || [])
-  .filter((a) => a.shape === "poly" && Array.isArray(a.pts) && a.pts.length >= 3 && norm(a.name) === DOOR_ZONE_NAME)
-  .map((a) => a.pts.map((q) => [q.x, q.y]));
+  .filter((a) => String(a.name ?? "").trim().toLowerCase() === DOOR_ZONE_NAME)
+  .map(shapePts).filter(Boolean);
 
-// --- 3. Розміщення ----------------------------------------------------------
-const placements = [];          // для клієнта (і ядра): розміщення в КЛІТИНКАХ
-const doors = [];               // { id, floor, cx, cy, closed, open, zone } (клітинки)
-const doorPlacements = [];      // для сервера: мінімальні розміщення дверей (індекс колізій кадрів)
-const autoPolys = [];           // автоколізія: { id, floor, pts }
-const warnedNoCollision = new Set();
+// --- Види тайлів за папкою (map-src/folder-kinds.json) ------------------------------------
+// Лише для автоколізій стін/огорожі/стовпів. На порядок малювання вид НЕ впливає.
+const kindsFile = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../map-src/folder-kinds.json");
+const cfg = JSON.parse(fs.readFileSync(kindsFile, "utf8"));
+const folderById = new Map((raw.tileFolders || []).map((f) => [f.id, f]));
+const errors = [], warnings = [];
+
+const AXIS_NAME = ["невідомо", "L", "R"];
+
+// --- Теги: клас малювання дає shared/sort.js; map-src/tags.json — лише ефект «двері» ------------
+const tagsFile = JSON.parse(fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../map-src/tags.json"), "utf8"));
+const tagTable = new Map(Object.entries(tagsFile.tags || {}).map(([k, v]) => [k.trim().toLowerCase(), v]));
+const norm = (v) => (typeof v === "string" ? v.trim().toLowerCase() : "");
+const unknownTags = new Set();
+function noteTag(v) { const k = norm(v); if (k && S.classFromTag(k) < 0 && !tagTable.has(k)) unknownTags.add(v.trim()); }
+/** Ефект «двері»: тег на розміщенні, тайлі або папці (вгору по вкладених). */
+function isDoorTag(p, t) {
+  const list = [p.tag, t.tag];
+  for (let fid = t.folderId, n = 0; fid && folderById.has(fid) && n < 50; n++) { list.push(folderById.get(fid).tag); fid = folderById.get(fid).parentId; }
+  list.forEach(noteTag);
+  return list.some((v) => tagTable.get(norm(v))?.door === true);
+}
+
+// --- Шари: прихований шар у грі не малюється ---------------------------------
+const hiddenLayers = new Set(raw.layers.filter((l) => l.visible === false).map((l) => l.id));
+
+// --- 1. Тайли, які реально використані на карті -----------------------------
+const usedIds = new Set(raw.placements.filter((p) => !hiddenLayers.has(p.layerId)).map((p) => p.tileId));
+const tiles = {};   // для клієнта
+const build = {};   // лише для збірки (вид, вісь, точка землі)
+const sizes = {};
+for (const id of usedIds) {
+  const t = raw.tiles[id];
+  if (!t || typeof t.dataURL !== "string") continue;
+  const buf = Buffer.from(t.dataURL.split(",")[1], "base64");
+  pngOut.push([id, buf]);
+  const { w, h } = pngSize(buf);
+  sizes[id] = { w, h };
+  // Кадри: [sx, sw, ox, oy] — звідки брати кадр у картинці і зсув лівого верхнього кута від якоря (-ширина*pivotX, -висота*pivotY).
+  // Ті самі формули, що GameCore.box / drawParams: кадри різної ширини (tile.frames) зі своїм pivot, або рівна смуга animFrames.
+  let fr;
+  if (Array.isArray(t.frames) && t.frames.length > 1) {
+    fr = t.frames.map((f) => [f.x, f.w, -(f.w * f.pivotX), -(h * f.pivotY)]);
+  } else {
+    const n = t.animFrames > 1 ? Number(t.animFrames) : 1, sw = w / n, pv = G.tilePivot(t);
+    fr = Array.from({ length: n }, (_, i) => [i * sw, sw, -(sw * pv.x), -(h * pv.y)]);
+  }
+  tiles[id] = {
+    h, fr,
+    n: t.animFrames > 1 ? Number(t.animFrames) : 1,          // кадрів для анімації (як GameCore.frameIndex)
+    ms: t.animFrameMs ? Number(t.animFrameMs) : 150,
+    loop: t.animLoop ? 1 : 0,
+  };
+
+  // Вид, світло/темно — з папки (лише для автоколізій).
+  const info = classifyTile(t, folderById, cfg);
+  const label = `${id} «${t.name ?? ""}» (${[...info.chain].reverse().join("/") || "без папки"})`;
+  let kind = info.kind;
+  if (!kind) {
+    const msg = `тайл ${label} використаний на карті, але його папки немає в map-src/folder-kinds.json`;
+    if (cfg.strictKinds || process.env.STRICT_KINDS === "1") errors.push(msg);
+    else { kind = cfg.defaultKind || "prop"; warnings.push(`${msg} — взято вид «${kind}»`); }
+  }
+  const fw0 = fr[0][1];
+  const png = decodePng(buf);
+  const gp = groundPoint(png, fw0) || { bx: fw0 / 2, by: h };
+  const pic = axisFromPicture(png, fw0);
+  const byShade = info.shade ? cfg.axisByShade[info.shade] : 0;
+  const axis = pic || byShade || 0;
+  if (cfg.axisKinds.includes(kind)) {
+    if (pic && byShade && pic !== byShade) {
+      errors.push(`тайл ${label}: картинка має вісь ${AXIS_NAME[pic]}, а папка «${info.shade === "light" ? "Світлі" : "Темні"}» вимагає ${AXIS_NAME[byShade]} — тайл у не тій папці`);
+    } else if (!axis && !info.axisless) {
+      warnings.push(`тайл ${label}: не вдалося визначити вісь (і це не кут) — малюватиметься як кут`);
+    }
+  }
+  build[id] = { kind, axis, fw0, gbx: gp.bx, gby: gp.by, ha: bottomHalfAxes(png, fw0) };
+}
+
+// --- 2. Розміщення -------------------------------------------------------------
+// Клієнту: [tileId, ax, ay, flags, level, cls, gf, building, door, af] — у ПОРЯДКУ МАЛЮВАННЯ (знизу вгору).
+//   ax, ay   — якір (точка прив'язки тайла на карті; ay — лінія сортування)
+//   flags    — 1: flipX, 2: flipY, 4: дах
+//   level    — рівень шару; cls — клас з тега (SortRules.CLS)
+//   gf       — поверх групи (1..15, дах = 1000) — лише для ховання верхніх поверхів, коли гравець у будинку
+//   building — номер будинку (група з редактора, 1..), 0 = без групи
+//   door     — номер дверей (1..), 0 = не двері
+//   af       — фіксований кадр (p.animFrame), -1 = немає
+const W = G.makeWorld(raw, sizes);
 const missingTiles = new Map();
-const seen = new Set();
-let dupPlacements = 0, anyFloorTag = false;
+const seenPlacement = new Set();
+let dupPlacements = 0, hiddenCount = 0;
+const list = [];
+for (const p of raw.placements) {
+  if (hiddenLayers.has(p.layerId)) { hiddenCount++; continue; }
+  if (!tiles[p.tileId]) { missingTiles.set(p.tileId, (missingTiles.get(p.tileId) || 0) + 1); continue; }
+  const dupKey = [p.tileId, p.x, p.y, p.layerId, p.flipX ? 1 : 0, p.flipY ? 1 : 0, p.isRoof ? 1 : 0, p.floor ?? "", p.group ?? ""].join("|");
+  if (seenPlacement.has(dupKey)) { dupPlacements++; continue; } // той самий тайл у тій самій точці двічі — зайве
+  seenPlacement.add(dupKey);
+  // Редактор завжди пише scaleX/scaleY; у ручних/старих файлах їх може не бути — без них GameCore.box дає NaN.
+  list.push({ scaleX: 1, scaleY: 1, ...p });
+}
+// Єдиний порядок малювання — з редактора (GameCore.drawOrder -> SortRules). Відносний порядок list = порядок у файлі.
+const ordered = G.drawOrder(W, list, null);
+
+const placements = [];
+const doors = [];      // { id, level, cx, cy, closed, open, zone }
+const floorMask = [];  // [level, cx, cy, hw, hh] — підлога поверхів групи 2+
+const buildingByName = new Map(); // назва групи -> { name, floors: { поверх: [[cx, cy, hw, hh, level], ...] } }
+const autoPolys = [];  // { id, level, pts }
+const warnedNoCollision = new Set();
+const levelsWithTiles = new Set();
+const groupLevels = new Map(); // група -> { roof: [рівні], other: [рівні] }
 let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
 const cc = cfg.collision || {};
 
-for (const praw of raw.placements) {
-  const ct = tiles[praw.tileId];
-  if (!ct) { missingTiles.set(praw.tileId, (missingTiles.get(praw.tileId) || 0) + 1); continue; }
-  const dupKey = [praw.tileId, praw.x, praw.y, praw.z, praw.layerId, praw.flipX ? 1 : 0, praw.flipY ? 1 : 0, praw.isRoof ? 1 : 0].join("|");
-  if (seen.has(dupKey)) { dupPlacements++; continue; }
-  seen.add(dupKey);
+for (const p of ordered) {
+  const t = raw.tiles[p.tileId], b = build[p.tileId];
+  if ((p.scaleX ?? 1) !== 1 || (p.scaleY ?? 1) !== 1 || p.rotation || p.skewX) {
+    warnings.push(`розміщення ${p.id}: масштаб/поворот/нахил — гра їх не малює`);
+  }
+  const a = G.anchor(W, t);
+  const ax = p.x + a.x, ay = p.y + a.y;
+  const level = G.levelOf(W, p), cls = G.placementClass(W, p), gf = G.floorOf(p);
+  levelsWithTiles.add(level);
+  const box = G.box(W, p, 0); // рамка кадру 1 (як «офіційна» рамка редактора)
+  const isGround = G.isGround(W, p) && !p.isRoof;
 
-  const fl = floorOfPlacement(praw);
-  const p = { id: praw.id, tileId: praw.tileId, x: praw.x, y: praw.y };
-  if (LIFTED && praw.group && !praw.isRoof && fl >= 2) p.y += unlift(fl);
-  if (praw.z) p.z = praw.z;
-  if (praw.group) p.group = praw.group;
-  if (Number.isFinite(praw.floor) && praw.floor >= 1) p.floor = Math.min(15, Math.floor(praw.floor));
-  if (praw.isRoof) p.isRoof = true;
-  if (praw.tag) p.tag = praw.tag;
-  if (praw.shadowOf) p.shadowOf = praw.shadowOf;
-  if (praw.flipX) p.flipX = true;
-  if (praw.flipY) p.flipY = true;
-  if (praw.scaleX != null && praw.scaleX !== 1) p.scaleX = praw.scaleX;
-  if (praw.scaleY != null && praw.scaleY !== 1) p.scaleY = praw.scaleY;
-  if (praw.rotation || praw.skewX) console.warn(`УВАГА: ${praw.id} має поворот/нахил — гра це не підтримує`);
-  placements.push(p);
+  if (p.group) {
+    if (!buildingByName.has(p.group)) buildingByName.set(p.group, { name: p.group, floors: {} });
+    const gl = groupLevels.get(p.group) || { roof: [], other: [] };
+    (p.isRoof ? gl.roof : gl.other).push(level); groupLevels.set(p.group, gl);
+    // «Я в будинку»: ромб підлоги групи — як GameCore.insideGroups (центр, піввисота 16.5, запас 8/4 дає клієнт).
+    if (isGround) {
+      const cx = (box.x0 + box.x1) / 2, cy = box.y0 + 16.5, hw = (box.x1 - box.x0) / 2;
+      (buildingByName.get(p.group).floors[gf] ||= []).push([cx, cy, hw, 16.5, level]);
+      if (gf >= 2) floorMask.push([level, cx, cy, hw, 16.5]);
+    }
+  }
+  const bIdx = p.group ? [...buildingByName.keys()].indexOf(p.group) + 1 : 0;
 
-  const rawTile = raw.tiles[praw.tileId];
-  const tags = [...tileTags(rawTile), praw.tag];
-  if (!praw.isRoof && tags.some((v) => norm(v) === FLOOR_TAG)) anyFloorTag = true;
-
-  // Рамка: ядро рахує піднятою на поверх; для автоколізії й дверей потрібна непіднята (клітинка).
-  const bb = TWGeometry.bbox(grid, ct, p, FLOOR_H);
-  const lift = TWGeometry.lift(p, FLOOR_H);
-  minX = Math.min(minX, bb.x0); minY = Math.min(minY, bb.y0); maxX = Math.max(maxX, bb.x1); maxY = Math.max(maxY, bb.y1);
-
-  // Двері
-  let isDoor = false;
-  if (tags.some((v) => norm(v) === DOOR_TAG) && !praw.isRoof) {
-    const label = `${praw.id ?? praw.tileId} (тайл ${praw.tileId} «${rawTile.name ?? ""}»)`;
-    const byFrame = (praw.id && frameCollByPlacement.get(praw.id)) || [];
-    if (!ct.frames || ct.frames.length !== 2) warnings.push(`двері ${label}: потрібен тайл рівно з 2 кадрами (1 — закриті, 2 — відчинені); гра ці двері пропускає`);
-    else if (!praw.id) warnings.push(`двері ${label}: у розміщення нема id — стан дверей не вдасться зберегти; пропущено`);
+  // Двері (тег «двері» з map-src/tags.json): тайл з 2 кадрами (1 — закриті, 2 — відчинені). Колізії кадрів — з редактора.
+  let doorIdx = 0;
+  if (isDoorTag(p, t) && !p.isRoof) {
+    const label = `${p.id ?? p.tileId} (тайл ${p.tileId} «${t.name ?? ""}»)`;
+    const byFrame = (p.id && frameCollByPlacement.get(p.id)) || [];
+    if (tiles[p.tileId].fr.length !== 2) warnings.push(`двері ${label}: потрібен тайл рівно з 2 кадрами (1 — закриті, 2 — відчинені); гра ці двері пропускає`);
+    else if (!p.id) warnings.push(`двері ${label}: у розміщення нема id — стан дверей не вдасться зберегти; пропущено`);
     else if (!byFrame[0]?.length || !byFrame[1]?.length) warnings.push(`двері ${label}: у редакторі нема колізії для ${!byFrame[0]?.length ? "кадру 1 (закриті)" : "кадру 2 (відчинені)"} — двері пропущено`);
     else {
       const [cx, cy] = polyCenter(byFrame[0].flat());
-      doors.push({ id: praw.id, tileId: praw.tileId, px: p.x, py: p.y, floor: fl, cx, cy, closed: byFrame[0], open: byFrame[1], zone: [], group: praw.group });
-      isDoor = true;
+      doors.push({ id: p.id, level, cx: Math.round(cx * 10) / 10, cy: Math.round(cy * 10) / 10, closed: byFrame[0], open: byFrame[1], zone: [] });
+      doorIdx = doors.length;
     }
   }
 
-  // Автоколізія за видом папки: стіни/огорожа — смуга за лінією основи, кути — за формою низу; стовпи — коло.
-  const a = auto[praw.tileId];
-  if (!isDoor && a && !praw.isRoof) {
-    const x0 = Math.round(bb.x0), y0 = Math.round(bb.y0 + lift);
-    const fw = bb.w;
-    const pvx = x0 + fw * bb.pv.x;
-    let gx = x0 + a.gbx;
-    const gy = y0 + a.gby;
-    if (p.flipX) gx = 2 * pvx - gx;
-    const lvl = Math.max(1, fl);
-    if (a.kind === "wall" || a.kind === "fence") {
-      if (!a.axis && !a.ha[0] && !a.ha[1]) warnedNoCollision.add(`${praw.tileId} «${rawTile.name ?? ""}»`);
-      const halves = a.axis ? [a.axis, a.axis] : a.ha;
-      wallBands(gx, gy, fw, halves, !!p.flipX, (cc[a.kind] || { thickness: 8 }).thickness).forEach((pts, i) =>
-        autoPolys.push({ id: `auto:${praw.id ?? praw.tileId}:${i}`, floor: lvl, pts }));
-    } else if (a.kind === "pillar") {
-      autoPolys.push({ id: `auto:${praw.id ?? praw.tileId}`, floor: lvl, pts: pillarPoly(gx, gy, (cc.pillar || { radius: 5 }).radius) });
+  // Автоколізія з виду тайла (стіни/огорожа — смуга за лінією основи, кути — з форми низу; стовпи — коло). Рівень = рівень шару.
+  if (!p.isRoof && (b.kind === "wall" || b.kind === "fence" || b.kind === "pillar")) {
+    const x0 = Math.round(box.x0), y0 = Math.round(box.y0);
+    const pvx = x0 + b.fw0 * box.pv.x;
+    let gx = x0 + b.gbx;
+    const gy = y0 + b.gby;
+    if (p.flipX) gx = 2 * pvx - gx; // віддзеркалення навколо pivot, як при малюванні
+    if (b.kind === "pillar") {
+      autoPolys.push({ id: `auto:${p.id ?? p.tileId}`, level, pts: pillarPoly(gx, gy, (cc.pillar || { radius: 5 }).radius) });
+    } else {
+      if (!b.axis && !b.ha[0] && !b.ha[1]) warnedNoCollision.add(`${p.tileId} «${t.name ?? ""}»`);
+      const halves = b.axis ? [b.axis, b.axis] : b.ha;
+      wallBands(gx, gy, b.fw0, halves, !!p.flipX, (cc[b.kind] || { thickness: 8 }).thickness).forEach((pts, i) =>
+        autoPolys.push({ id: `auto:${p.id ?? p.tileId}:${i}`, level, pts }));
     }
   }
+
+  const flags = (p.flipX ? 1 : 0) | (p.flipY ? 2 : 0) | (p.isRoof ? 4 : 0);
+  const af = p.animFrame != null && Number.isFinite(Number(p.animFrame)) ? Number(p.animFrame) | 0 : -1;
+  placements.push([p.tileId, ax, ay, flags, level, cls, gf, bIdx, doorIdx, af]);
+  minX = Math.min(minX, box.x0); minY = Math.min(minY, box.y0);
+  maxX = Math.max(maxX, box.x1); maxY = Math.max(maxY, box.y1);
 }
 
 // Зони дверей: область «двері» з редактора, що перетинає колізію дверей (будь-якого кадру), належить цим дверям.
 // Немає такої області — запасна зона: опукла оболонка колізій обох кадрів плюс запас на розмір ніг.
-// Усе ще в тих координатах, що в експорті (до переведення поверхів у клітинки), тож перетин чесний.
-const zonePad = (cc.door || {}).zonePad || [6, 3];
+const zonePad = ((cfg.collision || {}).door || {}).zonePad || [6, 3];
 for (const d of doors) {
   const own = [...d.closed, ...d.open];
   d.zone = doorZones.filter((z) => own.some((dp) => polysOverlap(z, dp)));
@@ -271,63 +296,67 @@ for (const d of doors) {
     d.zone = [convexHull(pts)];
     warnings.push(`двері ${d.id}: у редакторі нема області «${DOOR_ZONE_NAME}», що перетинає колізію дверей — зону побудовано автоматично`);
   }
-  // Старий експорт: колізії й зона дверей поверху N теж піднято — повертаємо в клітинки.
-  const dy = unlift(d.floor);
-  if (dy) {
-    const sh = (list) => list.map((poly) => poly.map(([x, y]) => [x, y + dy]));
-    d.closed = sh(d.closed); d.open = sh(d.open); d.zone = sh(d.zone); d.cy += dy;
-  }
-  d.cx = Math.round(d.cx * 10) / 10; d.cy = Math.round(d.cy * 10) / 10;
 }
 
-// --- 4. Межі світу: за розміщеними тайлами + відступ -----------------------
+// --- 3. Межі світу: за розміщеними тайлами + відступ ------------------------
 const PAD = 16;
-const bounds = { minX: Math.round(minX + PAD), minY: Math.round(minY + PAD), maxX: Math.round(maxX - PAD), maxY: Math.round(maxY - PAD) };
+const bounds = placements.length
+  ? { minX: Math.round(minX) + PAD, minY: Math.round(minY) + PAD, maxX: Math.round(maxX) - PAD, maxY: Math.round(maxY) - PAD }
+  : { minX: 0, minY: 0, maxX: 0, maxY: 0 };
 
-// --- 5. Колізії: редактор (solid і floorTransition) + автоколізія -------------
+// --- 4. Колізії, переходи, спавни для сервера ---------------------------------
+// Колізія діє на своєму РІВНІ (c.level, типово 0). Форми rect/circle переводяться в багатокутник.
 const collisions = [];
 for (const c of raw.collisions || []) {
-  if (c.type === "floorTransition") {
-    collisions.push(shiftShape(c, unlift(c.onFloor ?? c.fromFloor ?? 1)));
-  } else if ((c.type || "solid") === "solid") {
-    const f = Number.isFinite(c.onFloor) && c.onFloor >= 1 ? Math.floor(c.onFloor) : 1;
-    collisions.push({ ...shiftShape(c, unlift(f)), type: "solid", onFloor: f });
-  } else if (c.type === "trigger" && Number.isFinite(c.floor)) {
-    warnings.push(`колізія ${c.id}: тригер зі зміною поверху більше не підтримується — використай зону типу «floorTransition» (ядро: core/movement.js)`);
-  }
+  if ((c.type || "solid") !== "solid") continue;
+  const pts = shapePts(c);
+  if (pts) collisions.push({ id: c.id, level: levelOfColl(c), pts });
 }
-for (const ap of autoPolys) collisions.push({ id: ap.id, shape: "poly", type: "solid", onFloor: ap.floor, auto: true, pts: ap.pts.map(([x, y]) => ({ x, y })) });
+collisions.push(...autoPolys);
 { // однакові багатокутники (ручні й авто) — зайве: лишаємо перший
-  const sig = (c) => (c.type === "floorTransition" ? "T" + (c.onFloor ?? 1) : "S" + c.onFloor) + JSON.stringify(Array.isArray(c.pts) ? c.pts.map((q) => [Math.round(q.x * 10), Math.round(q.y * 10)]) : c);
-  const seenC = new Set(); let dup = 0;
+  const seen = new Set(); let dup = 0;
   for (let i = collisions.length - 1; i >= 0; i--) {
-    const k = sig(collisions[i]);
-    if (seenC.has(k)) { collisions.splice(i, 1); dup++; } else seenC.add(k);
+    const k = collisions[i].level + JSON.stringify(collisions[i].pts.map(([x, y]) => [Math.round(x * 10), Math.round(y * 10)]));
+    if (seen.has(k)) { collisions.splice(i, 1); dup++; } else seen.add(k);
   }
   if (dup) console.log(`Прибрано однакових колізій: ${dup}`);
 }
-const transitions = collisions.filter((c) => c.type === "floorTransition");
-const solids = collisions.filter((c) => c.type === "solid");
-
-// Перевірка переходів між поверхами: зони двох поверхів мають торкатись або перекриватись, інакше поверх не зміниться.
-const zoneFrom = (z) => (z.fromFloor ? z.fromFloor : z.onFloor || 1);
-const polyOf = (z) => (z.pts || []).map((q) => [q.x, q.y]);
-for (const t of transitions) {
-  const partner = transitions.some((o) => o !== t && o.toFloor === zoneFrom(t) && zoneFrom(o) === (t.toFloor ?? 0) && polysOverlap(polyOf(t), polyOf(o)));
-  if (!partner) warnings.push(`зона переходу ${t.id} (${zoneFrom(t)}→${t.toFloor}) не торкається зони-пари: поверх через неї не зміниться`);
+// Переходи між рівнями — як у редакторі: ПАРНІ зони floorTransition (level -> toLevel). Правило зміни рівня — на сервері.
+const transitions = [];
+for (const c of raw.collisions || []) {
+  if (c.type === "trigger" && Number.isFinite(c.floor)) { warnings.push(`колізія ${c.id}: тригер з полем floor як перехід більше не підтримується — зроби пару зон floorTransition`); continue; }
+  if (c.type !== "floorTransition") continue;
+  if (!Number.isFinite(c.toLevel)) { warnings.push(`перехід ${c.id}: нема toLevel — пропущено`); continue; }
+  const pts = shapePts(c);
+  if (pts) transitions.push({ id: c.id, level: levelOfColl(c), toLevel: c.toLevel, pts });
 }
+// Спавн: рівень з точки (якщо редактор його дасть), інакше 1 — рівень, по якому ходять.
+const SPAWN_LEVEL = 1;
+const spawns = (raw.spawns || []).map((s) => ({ x: s.x, y: s.y, level: Number.isFinite(s.level) ? s.level : SPAWN_LEVEL }));
 
-const spawns = (raw.spawns || []).map((s) => ({ x: s.x, y: s.y }));
-
+// --- 5. Перевірки карти ----------------------------------------------------------------------
 if (missingTiles.size) warnings.push(`${[...missingTiles.values()].reduce((a, b) => a + b, 0)} розміщень посилаються на тайли, яких немає у файлі карти (${[...missingTiles.keys()].join(", ")}) — вони НЕ потрапили в гру. Експорт редактора не віддав для них картинок.`);
-if (!anyFloorTag) warnings.push("У карті немає жодного тега «Підлога» (на розміщенні, тайлі чи папці): ядро візьме запасне правило — папки «Ромби»/«Плита» = підлога. Постав тег «Підлога» на папку з ромбами.");
+if (hiddenCount) warnings.push(`${hiddenCount} розміщень з прихованих шарів (visible: false) — у гру не потрапили`);
+if (unknownTags.size) warnings.push(`теги, яких не знає ні shared/sort.js, ні map-src/tags.json (ігноруються): ${[...unknownTags].join(", ")}`);
 if (dupPlacements) warnings.push(`${dupPlacements} розміщень — дубль того самого тайла в тій самій точці (пропущено)`);
 for (const n of warnedNoCollision) warnings.push(`тайл ${n}: не вдалося визначити форму низу — колізії не створено`);
+for (const [g, gl] of groupLevels) {
+  if (gl.roof.length && gl.other.length && Math.min(...gl.roof) <= Math.max(...gl.other)) {
+    warnings.push(`будинок «${g}»: дах на рівні ${Math.min(...gl.roof)}, а не-дах має рівень ${Math.max(...gl.other)} — дах не вищий за решту будинку`);
+  }
+}
+const noTiles = (lv) => !levelsWithTiles.has(lv);
+const collLevels = [...new Set(collisions.map((c) => c.level))].filter(noTiles);
+if (collLevels.length) warnings.push(`колізії на рівнях без жодного тайла: ${collLevels.join(", ")}`);
+for (const d of doors) if (noTiles(d.level)) warnings.push(`двері ${d.id} на рівні ${d.level}, де нема тайлів`);
+for (const tr of transitions) {
+  if (!transitions.some((o) => o !== tr && o.level === tr.toLevel && o.toLevel === tr.level)) warnings.push(`перехід ${tr.id} (${tr.level}→${tr.toLevel}) не має парної зони (${tr.toLevel}→${tr.level}) — рівень не зміниться`);
+}
+if (!spawns.length) warnings.push(`у карті нема точок спавну — гравець з'явиться біля центру світу на рівні ${SPAWN_LEVEL}`);
 
-const kindCounts = {};
-for (const p of placements) { const k = auto[p.tileId]?.kind || "—"; kindCounts[k] = (kindCounts[k] || 0) + 1; }
+const levelsUsed = [...levelsWithTiles].sort((a, b) => a - b);
+console.log(`Рівні з тайлами: ${levelsUsed.join(", ") || "—"}`);
 console.log(`Автоколізій: ${autoPolys.length}; дверей: ${doors.length}`);
-console.log("Види розміщень (для автоколізії):", JSON.stringify(kindCounts));
 if (warnings.length) console.log(`\nПОПЕРЕДЖЕННЯ (${warnings.length}):\n` + warnings.map((w) => "  - " + w).join("\n"));
 if (errors.length) {
   console.error(`\nПОМИЛКИ (${errors.length}) — карту НЕ збудовано, старі файли гри не змінено:\n` + errors.map((e) => "  - " + e).join("\n"));
@@ -338,28 +367,15 @@ if (errors.length) {
 fs.rmSync(OUT_TILES, { recursive: true, force: true });
 fs.mkdirSync(OUT_TILES, { recursive: true });
 for (const [id, buf] of pngOut) fs.writeFileSync(path.join(OUT_TILES, `${id}.png`), buf);
-
-const toPts = (poly) => poly.map(([x, y]) => ({ x, y }));
-// Сервер: колізії у форматі редактора + кадри дверей (frameCollisions) + мінімальні розміщення й тайли дверей для core/movement.js makeIndex.
-const frameCollisions = [];
-const serverTiles = {};
-for (const d of doors) {
-  serverTiles[d.tileId] = { frames: tiles[d.tileId].frames };
-  doorPlacements.push({ id: d.id, tileId: d.tileId, x: d.px, y: d.py, floor: d.floor, group: d.group });
-  [d.closed, d.open].forEach((polys, frame) => polys.forEach((poly, i) => frameCollisions.push({ id: `fc:${d.id}:${frame}:${i}`, shape: "poly", placementId: d.id, tileId: d.tileId, frame, pts: toPts(poly) })));
-}
-fs.writeFileSync("data/server-map.json", JSON.stringify({
-  name: raw.name, bounds, spawns, collisions, frameCollisions, placements: doorPlacements, tiles: serverTiles,
-  doors: doors.map((d) => ({ id: d.id, floor: d.floor, cx: d.cx, cy: d.cy, zone: d.zone.map((poly) => toPts(poly)) })),
-}));
+fs.writeFileSync("data/server-map.json", JSON.stringify({ name: raw.name, bounds, collisions, transitions, floorMask, spawns, doors }));
 fs.writeFileSync("public/assets/map.json", JSON.stringify({
-  format: 9, name: raw.name, bounds,
-  project: { gridType: grid.gridType, cellSize: grid.cellSize, floorH: FLOOR_H, tiles, tileFolders: (raw.tileFolders || []).map((f) => ({ id: f.id, name: f.name, parentId: f.parentId ?? null, ...(f.tag ? { tag: f.tag } : {}) })) },
-  doors: doors.map((d) => ({ id: d.id, floor: d.floor, cx: d.cx, cy: d.cy })),
+  format: 9, name: raw.name, bounds, tiles,
+  buildings: [...buildingByName.values()],
+  doors: doors.map((d) => ({ id: d.id, level: d.level, cx: d.cx, cy: d.cy })),
   placements,
 }));
-// Для режиму ?debug у клієнті (малює колізії й зони переходів поверх карти). Грі НЕ потрібен.
-fs.writeFileSync("public/assets/debug-collisions.json", JSON.stringify(collisions.filter((c) => Array.isArray(c.pts)).map((c) => ({ floor: c.type === "floorTransition" ? zoneFrom(c) : c.onFloor, transition: c.type === "floorTransition", pts: c.pts.map((q) => [q.x, q.y]) }))));
+// Для режиму ?debug у клієнті (малює колізії поверх карти). Грі НЕ потрібен.
+fs.writeFileSync("public/assets/debug-collisions.json", JSON.stringify(collisions.map((c) => c.pts)));
 
-console.log(`Карта "${raw.name}": ${placements.length} тайлів, ${Object.keys(tiles).length} картинок, ${solids.length} колізій (по поверхах: ${JSON.stringify(solids.reduce((a, c) => ((a[c.onFloor] = (a[c.onFloor] || 0) + 1), a), {}))}), ${transitions.length} зон переходів між поверхами, ${doors.length} дверей, ${spawns.length} спавнів`);
+console.log(`Карта "${raw.name}": ${placements.length} тайлів, ${Object.keys(tiles).length} картинок, ${collisions.length} колізій (по рівнях: ${JSON.stringify(collisions.reduce((a, c) => ((a[c.level] = (a[c.level] || 0) + 1), a), {}))}), ${transitions.length} зон переходу, ${floorMask.length} плиток підлоги поверхів 2+, ${spawns.length} спавнів`);
 console.log("Межі:", bounds);

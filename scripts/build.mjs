@@ -14,11 +14,13 @@ if (fs.existsSync("map-src/map.json")) {
 await build({
   entryPoints: ["server/index.ts"], outfile: "dist/server.js",
   bundle: true, platform: "node", format: "esm", target: "node22",
+  logOverride: { "commonjs-variable-in-esm": "silent" }, // shared/*.js — дослівні копії з редактора (UMD)
   packages: "external", // ws лишається в node_modules
 });
 await build({
   entryPoints: ["client/main.ts"], outfile: "public/game.js",
   bundle: true, platform: "browser", format: "iife", target: "es2020", minify: false,
-  define: { __BUILD_ID__: JSON.stringify("core-v1 " + new Date().toISOString().slice(0, 16).replace("T", " ")) },
+  logOverride: { "commonjs-variable-in-esm": "silent" },
+  define: { __BUILD_ID__: JSON.stringify("render-v11 " + new Date().toISOString().slice(0, 16).replace("T", " ")) },
 });
 console.log("Збірка готова.");

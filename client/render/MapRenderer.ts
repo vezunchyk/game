@@ -1,68 +1,102 @@
 // ============================================================================
 // client/render/MapRenderer.ts
-// Малює карту з TileWeaver. ПОРЯДОК малювання, «я в будинку», підйом поверху й геометрію тайлів рахує ЯДРО (core/):
-// той самий код, що в «Перегляді» редактора. Тут лише картинки: звести дані карти до ядра, намалювати список, який воно віддало,
-// і плавно гасити верх будинку (це рішення клієнта: ядро лише каже, що має зникнути — TWScene.hiddenFor).
+// Малює карту з TileWeaver рівно так, як «Перегляд» редактора.
 //
-//   TWScene.order(...)  — повний порядок малювання (тайли + персонажі) від заднього до переднього
-//   TWScene.hiddenFor   — яку частину будинку сховати, коли я всередині
-//   TWGeometry.bbox     — де на екрані стоїть тайл (точка прив'язки, pivot кадру, підйом на поверх)
+// Порядок малювання — ОДНЕ правило з редактора (shared/sort.js):
+//   рівень шару -> клас (тег: підлога < тінь < без тега < балка) -> y якоря -> позиція шару -> номер
+// Збірка (scripts/build-map.mjs) уже віддає розміщення в цьому порядку, тут нічого не пересортовується.
+// Персонаж — звичайний стоячий елемент свого рівня з y ніг; при повній рівності малюється ПІСЛЯ тайлів.
+// Поверх групи (будинку) на порядок НЕ впливає: лише ховає верхні поверхи й дах, коли я в будинку
+// (ноги в ромбі тайла «підлога» цієї групи на МОЄМУ рівні) — як GameCore.insideGroups у редакторі.
+// Геометрія кадру — як GameCore.box / drawParams: лівий верхній кут = якір + зсув кадру, округлений Math.round.
 // ============================================================================
-import { TWGeometry, TWScene, type CoreProject, type MapPlacement, type MapTile } from "../../shared/core.js";
+import { SortRules } from "../../shared/rules.js";
 
 /** Як швидко верх будинку зникає/з'являється (за секунду, 0..1). */
 const FADE_PER_SEC = 5;
+/** Запас навколо ромба підлоги (світові px), як у редакторі (GameCore.insideGroups). */
+const INSIDE_PAD_X = 8;
+const INSIDE_PAD_Y = 4;
+/** Поверх групи для даху (вищий за будь-який поверх), як GameCore.floorOf. */
+const ROOF_KEY = 1000;
 
-/** Двері на карті: id (id розміщення з редактора), поверх і центр (для кнопки «двері поряд»). */
-export interface DoorInfo { id: string; floor: number; cx: number; cy: number; }
+/** Кадр тайла: [sx, sw, ox, oy] — звідки брати кадр у картинці і зсув лівого верхнього кута від якоря. */
+type Frame = [number, number, number, number];
+
+interface TileInfo {
+  h: number;
+  fr: Frame[];
+  /** Кадрів анімації (GameCore.frameIndex). */
+  n: number;
+  ms: number;
+  loop: number;
+}
+
+/** [tileId, ax, ay, flags(1=flipX, 2=flipY, 4=дах), level, cls, gf(поверх групи, дах=1000), building(0 = немає), door(0 = немає), af(фіксований кадр, -1 = немає)] */
+export type Placement = [string, number, number, number, number, number, number, number, number, number];
+
+export interface BuildingInfo {
+  name: string;
+  /** Ромби підлоги за поверхом групи: [центр x, центр y, півширина, піввисота, рівень]. */
+  floors: Record<string, [number, number, number, number, number][]>;
+}
+
+/** Двері на карті: id (id розміщення з редактора), рівень і центр (для кнопки «двері поряд»). */
+export interface DoorInfo { id: string; level: number; cx: number; cy: number; }
 
 export interface MapFile {
   format?: number;
   bounds: { minX: number; minY: number; maxX: number; maxY: number };
-  project: { gridType: CoreProject["gridType"]; cellSize: number; floorH?: number; tiles: Record<string, MapTile>; tileFolders?: CoreProject["tileFolders"] };
+  tiles: Record<string, TileInfo>;
+  buildings?: BuildingInfo[];
   doors?: DoorInfo[];
-  placements: MapPlacement[];
+  placements: Placement[];
 }
 
 export interface View { left: number; top: number; right: number; bottom: number; }
 
-/** Готовий до малювання тайл: картинка + рамка кожного кадру (дверям — по рамці на кадр, у кожного кадру свій pivot). */
+/** Один готовий до малювання тайл. */
 interface Item {
   img: HTMLImageElement;
-  tile: MapTile;
-  frames: number;
-  /** Рамки кадрів у координатах екрана (вже з підйомом поверху). Один кадр — одна рамка. */
-  boxes: ReturnType<typeof TWGeometry.bbox>[];
+  t: TileInfo;
+  /** Якір (точка прив'язки); ay — лінія сортування. */
+  ax: number; ay: number;
   flipX: boolean; flipY: boolean;
-  /** Номер дверей (з 1), 0 — не двері. Кадр дверей визначає їхній стан (0 — закриті, 1 — відчинені), а не анімація. */
+  level: number; cls: number;
+  /** Поверх групи (ROOF_KEY — дах): разом з building визначає, коли тайл гасне. */
+  gf: number;
+  building: Building | null;
+  /** Номер дверей (з 1), 0 — не двері. Кадр дверей = їхній стан (0 — закриті, 1 — відчинені). */
   door: number;
-  /** Прозорість верху будинку, до якого належить тайл (null — тайл без групи, не гасне). */
-  fade: Fade | null;
+  /** Фіксований кадр, -1 — немає. */
+  af: number;
+  /** Рамка кадру 1 (для відсікання за екраном), з запасом на ширші кадри. */
+  x0: number; y0: number; x1: number; y1: number;
 }
 
-/** Одна «частина будинку» (група + поверх або дах), що гасне разом. */
-interface Fade { rep: MapPlacement; alpha: number; }
+interface Building {
+  name: string;
+  floors: Map<number, [number, number, number, number, number][]>;
+  /** Поточна прозорість за поверхом групи (ROOF_KEY — дах). */
+  alpha: Map<number, number>;
+}
 
-/** Хто в кадрі: ноги в координатах клітинки, поверх і функція малювання (їй дають екранну позицію ніг — вже піднятих на поверх). */
+/** Хто в кадрі: персонаж (ноги) і його рівень. */
 export interface Actor {
   x: number; y: number;
-  floor: number;
-  draw: (x: number, y: number) => void;
+  level: number;
+  draw: () => void;
 }
 
-/** Глядач (моя камера): ноги в координатах клітинки і мій поверх. */
-export interface Viewer { x: number; y: number; floor: number; }
+/** Глядач (моя камера): ноги і мій рівень. */
+export interface Viewer { x: number; y: number; level: number; }
 
-type Box = ReturnType<typeof TWGeometry.bbox>;
+const STAND = SortRules.CLS.STAND;
 
 export class MapRenderer {
   bounds = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
-  private project!: CoreProject;
-  private ctx: unknown = null;
-  private floorH = 64;
-  private placements: MapPlacement[] = [];
-  private items = new Map<MapPlacement, Item>();
-  private fades: Fade[] = [];
+  private items: Item[] = [];
+  private buildings: Building[] = [];
   private doors: DoorInfo[] = [];
   private doorOpen: boolean[] = [];
   private lastFadeTime = 0;
@@ -80,7 +114,7 @@ export class MapRenderer {
     }
     const imgs = new Map<string, HTMLImageElement>();
     await Promise.all(
-      Object.keys(map.project.tiles).map(
+      Object.keys(map.tiles).map(
         (id) => new Promise<void>((resolve) => {
           const img = new Image();
           img.onload = () => resolve();
@@ -93,42 +127,33 @@ export class MapRenderer {
     this.build(map, imgs);
   }
 
-  /** Зводить дані карти до ядра (окремо від завантаження — щоб перевіряти в тестах без браузера). */
+  /** Будує список малювання з даних карти (окремо від завантаження — щоб перевіряти в тестах без браузера). */
   build(map: MapFile, imgs: Map<string, HTMLImageElement>): void {
     this.bounds = map.bounds;
     this.doors = map.doors ?? [];
     this.doorOpen = this.doors.map(() => false);
-    this.floorH = map.project.floorH && map.project.floorH > 0 ? map.project.floorH : 64;
-    this.project = { gridType: map.project.gridType, cellSize: map.project.cellSize, floorH: this.floorH, tiles: map.project.tiles, tileFolders: map.project.tileFolders ?? [], placements: map.placements };
-    this.ctx = TWScene.makeContext(this.project);
-    this.placements = map.placements;
-    this.items = new Map();
-    this.fades = [];
-    const fadeByKey = new Map<string, Fade>();
-    const doorIndex = new Map(this.doors.map((d, i) => [d.id, i + 1]));
-    const grid = { gridType: this.project.gridType, cellSize: this.project.cellSize };
-
-    for (const p of this.placements) {
-      const tile = map.project.tiles[p.tileId];
-      const img = imgs.get(p.tileId);
-      if (!tile || !img) continue;
-      const frames = tile.frames && tile.frames.length > 1 ? tile.frames.length : Math.max(1, Math.floor(tile.animFrames ?? 1));
-      const boxes: Box[] = [];
-      for (let f = 0; f < frames; f++) boxes.push(TWGeometry.bbox(grid, tile, p, this.floorH, f));
-      // Верх будинку гасне цілою частиною: група + поверх (або дах). Розміщення без групи не гаснуть ніколи.
-      let fade: Fade | null = null;
-      if (p.group) {
-        const key = p.group + "|" + (p.isRoof ? "roof" : TWScene.floorOf(p));
-        fade = fadeByKey.get(key) ?? null;
-        if (!fade) { fade = { rep: p, alpha: 1 }; fadeByKey.set(key, fade); this.fades.push(fade); }
+    this.buildings = (map.buildings ?? []).map((b) => ({
+      name: b.name,
+      floors: new Map(Object.entries(b.floors).map(([n, d]): [number, [number, number, number, number, number][]] => [Number(n), d])),
+      alpha: new Map<number, number>(),
+    }));
+    this.items = map.placements.map((p) => {
+      const t = map.tiles[p[0]]!;
+      const building = p[7] ? (this.buildings[p[7] - 1] ?? null) : null;
+      if (building) building.alpha.set(p[6], 1);
+      // Рамка для відсікання: усі кадри (у дверей вони різні).
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const f of t.fr) {
+        x0 = Math.min(x0, p[1] + f[2]); y0 = Math.min(y0, p[2] + f[3]);
+        x1 = Math.max(x1, p[1] + f[2] + f[1]); y1 = Math.max(y1, p[2] + f[3] + t.h);
       }
-      this.items.set(p, { img, tile, frames, boxes, flipX: !!p.flipX, flipY: !!p.flipY, door: p.id ? doorIndex.get(p.id) ?? 0 : 0, fade });
-    }
-  }
-
-  /** Де малювати персонажа на екрані: ноги в клітинці, піднімаємо на поверх. */
-  drawPos(x: number, y: number, floor: number): { x: number; y: number } {
-    return TWScene.actorDrawPos(this.ctx, { x, y, floor });
+      return {
+        img: imgs.get(p[0])!, t, ax: p[1], ay: p[2],
+        flipX: (p[3] & 1) !== 0, flipY: (p[3] & 2) !== 0,
+        level: p[4], cls: p[5], gf: p[6], building, door: p[8], af: p[9],
+        x0: x0 - 1, y0: y0 - 1, x1: x1 + 1, y1: y1 + 1,
+      };
+    });
   }
 
   /** Сервер прислав список ВІДЧИНЕНИХ дверей (id): решта зачинені. */
@@ -137,83 +162,107 @@ export class MapRenderer {
     this.doorOpen = this.doors.map((d) => open.has(d.id));
   }
 
-  /** Найближчі двері на поверсі floor, до яких можна дотягнутись (відстань до центру; по вертикалі вдвічі менше — ізометрія). */
-  nearestDoor(x: number, y: number, floor: number, reach: number): { id: string; open: boolean } | null {
+  /** Найближчі двері на рівні level, до яких можна дотягнутись (відстань до центру; по вертикалі вдвічі менше — ізометрія). */
+  nearestDoor(x: number, y: number, level: number, reach: number): { id: string; open: boolean } | null {
     let best: { id: string; open: boolean } | null = null, bestD = reach + 1;
     this.doors.forEach((d, i) => {
-      if (d.floor !== floor) return;
+      if (d.level !== level) return;
       const dist = Math.hypot(x - d.cx, (y - d.cy) * 2);
       if (dist <= reach && dist < bestD) { bestD = dist; best = { id: d.id, open: this.doorOpen[i] === true }; }
     });
     return best;
   }
 
-  /** Кадр: ядро дає порядок (тайли й персонажі разом), ми малюємо його, гасячи верх будинку, в якому я стою. */
+  /**
+   * Місце персонажа в готовому списку: після останнього тайла з ключем (рівень, клас, y) <= (рівень персонажа, «без тега», y ніг).
+   * Те саме, що SortRules.compare з персонажем як останнім елементом (li/n більші за будь-який тайл).
+   */
+  slotOf(level: number, y: number): number {
+    let lo = 0, hi = this.items.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1, it = this.items[mid]!;
+      const c = (it.level - level) || (it.cls - STAND) || (it.ay - y);
+      if (c <= 0) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+  }
+
+  /** Кадр: тайли в готовому порядку, персонажі вставлені на свої місця. Прозорість — за будинком. */
   draw(ctx: CanvasRenderingContext2D, v: View, now: number, viewer: Viewer, actors: Actor[]): void {
     this.fade(viewer, now);
-    // viewer: -1 — ядро нічого не ховає саме: гасіння плавне, тож тайл лишається в порядку, поки не зникне зовсім.
-    const { order } = TWScene.order(this.ctx, this.placements, actors as unknown as Parameters<typeof TWScene.order>[2], { viewer: -1 });
-    for (const e of order) {
-      if (e.kind === "actor") {
-        const a = e.actor as unknown as Actor;
-        const at = this.drawPos(a.x, a.y, a.floor);
-        a.draw(at.x, at.y);
-        continue;
-      }
-      const it = this.items.get(e.p as MapPlacement);
-      if (it) this.drawItem(ctx, it, v, now);
+    // Кілька персонажів на одному місці — за (рівень, y), як у редакторі після всіх тайлів.
+    const slots = actors.map((a) => ({ a, at: this.slotOf(a.level, a.y) }))
+      .sort((p, q) => p.at - q.at || p.a.level - q.a.level || p.a.y - q.a.y);
+    let j = 0;
+    for (let i = 0; i < this.items.length; i++) {
+      while (j < slots.length && slots[j]!.at <= i) slots[j++]!.a.draw();
+      this.drawItem(ctx, this.items[i]!, v, now);
     }
+    while (j < slots.length) slots[j++]!.a.draw();
   }
 
-  /** ?debug: точки прив'язки (за ними сортується) всіх тайлів у кадрі. */
+  /** ?debug: якорі (лінія сортування) і рівень кожного тайла в кадрі. */
   drawDebug(ctx: CanvasRenderingContext2D, v: View): void {
-    ctx.fillStyle = "rgba(255,230,0,0.95)";
-    for (const it of this.items.values()) {
-      const b = it.boxes[0]!;
-      if (b.ax < v.left || b.ax > v.right || b.ay < v.top || b.ay > v.bottom) continue;
-      ctx.fillRect(b.ax - 1, b.ay - 1, 3, 3);
+    ctx.font = "6px monospace";
+    for (const it of this.items) {
+      if (it.ax < v.left || it.ax > v.right || it.ay < v.top || it.ay > v.bottom) continue;
+      if (this.alphaOf(it) <= 0.01) continue;
+      ctx.fillStyle = "rgba(255,230,0,0.95)";
+      ctx.fillRect(it.ax - 1, it.ay - 1, 3, 3);
+      ctx.fillStyle = "rgba(255,255,255,0.9)";
+      ctx.fillText(String(it.level), it.ax + 2, it.ay + 2);
     }
   }
 
-  /** Підйом поверху (px) для малювання колізій у ?debug. */
-  liftOf(floor: number): number { return this.floorH * (Math.max(1, floor) - 1); }
+  /** Прозорість тайла: лише тайли будинку (з групою), і лише ті, що вище за мій поверх групи, або дах. */
+  private alphaOf(it: Item): number {
+    return it.building ? (it.building.alpha.get(it.gf) ?? 1) : 1;
+  }
 
-  /** Плавно змінює прозорість будинків за ядром: я на підлозі будинку — поверхи вище мого і дах гаснуть. */
+  /** Плавно змінює прозорість будинків: ноги в ромбі підлоги будинку на моєму рівні — поверхи вище за цей і дах гаснуть. */
   private fade(viewer: Viewer, now: number): void {
     const dt = this.lastFadeTime ? Math.min(0.1, (now - this.lastFadeTime) / 1000) : 0;
     this.lastFadeTime = now;
-    const inside = TWScene.insideGroups(this.ctx, this.placements, viewer.x, viewer.y, viewer.floor);
-    for (const f of this.fades) {
-      const target = TWScene.hiddenFor(f.rep, inside, viewer.floor) ? 0 : 1;
-      f.alpha += Math.sign(target - f.alpha) * Math.min(Math.abs(target - f.alpha), FADE_PER_SEC * dt);
+    const step = (cur: number, target: number) => cur + Math.sign(target - cur) * Math.min(Math.abs(target - cur), FADE_PER_SEC * dt);
+    for (const b of this.buildings) {
+      let inside = -1; // поверх групи під ногами (найвищий, як у редакторі); -1 — я не в цьому будинку
+      for (const [gf, list] of b.floors) {
+        if (gf === ROOF_KEY || gf <= inside) continue;
+        if (list.some(([cx, cy, hw, hh, lv]) => lv === viewer.level &&
+          Math.abs(viewer.x - cx) / (hw + INSIDE_PAD_X) + Math.abs(viewer.y - cy) / (hh + INSIDE_PAD_Y) <= 1)) inside = gf;
+      }
+      for (const [key, cur] of b.alpha) b.alpha.set(key, step(cur, inside >= 0 && key > inside ? 0 : 1));
     }
   }
 
+  /** Поточний кадр — як GameCore.frameIndex: фіксований кадр головніший; двері — за станом; інакше цикл або кадр 0. */
+  private frameOf(it: Item, now: number): number {
+    const t = it.t;
+    let f = 0;
+    if (it.door) f = this.doorOpen[it.door - 1] ? 1 : 0;
+    else if (t.n >= 2 && it.af >= 0) f = Math.min(t.n - 1, it.af);
+    else if (t.n >= 2 && t.loop) f = Math.floor(now / t.ms) % t.n;
+    return Math.max(0, Math.min(t.fr.length - 1, f));
+  }
+
   private drawItem(ctx: CanvasRenderingContext2D, it: Item, v: View, now: number): void {
-    const alpha = it.fade ? it.fade.alpha : 1;
+    const alpha = this.alphaOf(it);
     if (alpha <= 0.01) return;
-    // Як у редакторі: анімація стоїть на кадрі 1, а крутиться лише з галочкою "Грати постійно"; двері — за станом.
-    const frame = it.door ? (this.doorOpen[it.door - 1] ? 1 : 0)
-      : it.frames > 1 && it.tile.animLoop ? Math.floor(now / (it.tile.animFrameMs || 150)) % it.frames : 0;
-    const b = it.boxes[frame] ?? it.boxes[0]!;
-    // Піксель-арт: рамка в цілих пікселях (як і в редакторі), pivot — там, де він лежить у цій рамці.
-    const x0 = Math.round(b.x0), y0 = Math.round(b.y0);
-    if (x0 >= v.right || x0 + b.w <= v.left || y0 >= v.bottom || y0 + b.h <= v.top) return;
-    // Джерело кадру в смузі: тайл зі своїми кадрами (двері) — за frames[i], решта — рівні кадри.
-    const fr = it.tile.frames && it.tile.frames.length > 1 ? it.tile.frames[frame] : null;
-    const srcW = fr ? fr.w : it.tile.w / it.frames;
-    const srcX = fr ? fr.x : frame * srcW;
+    if (it.x0 >= v.right || it.x1 <= v.left || it.y0 >= v.bottom || it.y1 <= v.top) return;
+    const [sx, sw, ox, oy] = it.t.fr[this.frameOf(it, now)]!;
+    const h = it.t.h;
+    // Лівий верхній кут — Math.round, як у редакторі (GameCore.drawParams).
+    const bx = Math.round(it.ax + ox), by = Math.round(it.ay + oy);
     if (alpha < 1) ctx.globalAlpha = alpha;
     if (it.flipX || it.flipY) {
-      // Віддзеркалення навколо pivot (як у редакторі).
-      const pvx = x0 + b.w * b.pv.x, pvy = y0 + b.h * b.pv.y;
+      // Віддзеркалення навколо pivot (pcx = bx + ширина*pivotX), як у редакторі.
       ctx.save();
-      ctx.translate(pvx, pvy);
+      ctx.translate(bx - ox, by - oy);
       ctx.scale(it.flipX ? -1 : 1, it.flipY ? -1 : 1);
-      ctx.drawImage(it.img, srcX, 0, srcW, it.tile.h, x0 - pvx, y0 - pvy, b.w, b.h);
+      ctx.drawImage(it.img, sx, 0, sw, h, ox, oy, sw, h);
       ctx.restore();
     } else {
-      ctx.drawImage(it.img, srcX, 0, srcW, it.tile.h, x0, y0, b.w, b.h);
+      ctx.drawImage(it.img, sx, 0, sw, h, bx, by, sw, h);
     }
     if (alpha < 1) ctx.globalAlpha = 1;
   }

@@ -2,11 +2,11 @@
 // server/game/World.ts
 // Ігровий світ: карта + всі гравці онлайн. Єдине місце, що змінює стан гри.
 // ============================================================================
-import { DOOR_PUSH_MAX, DOOR_REACH } from "../../shared/constants.js";
+import { DOOR_PUSH_MAX, DOOR_REACH, SPAWN_LEVEL } from "../../shared/constants.js";
 import type { MsgDoors, MsgSnapshot, PlayerState } from "../../shared/protocol.js";
 import { config } from "../config.js";
 import type { Door, GameMap } from "../map/MapLoader.js";
-import { footInShapes, isBlocked } from "./Collision.js";
+import { footInPolys, isBlocked } from "./Collision.js";
 import { stepPlayer } from "./Movement.js";
 import { Player } from "./Player.js";
 
@@ -21,13 +21,15 @@ export class World {
 
   /** Додає гравця у світ. Якщо збережена позиція не підходить — шукає вільне місце. */
   addPlayer(nick: string, savedX: number | null, savedY: number | null): Player {
-    let x: number, y: number;
-    if (savedX !== null && savedY !== null && !isBlocked(this.map, savedX, savedY, 1)) {
+    // Рівень у базі не зберігається: збережену точку перевіряємо на рівні спавну.
+    let x: number, y: number, level = SPAWN_LEVEL;
+    if (savedX !== null && savedY !== null && !isBlocked(this.map, savedX, savedY, SPAWN_LEVEL)) {
       x = savedX; y = savedY;
     } else {
-      ({ x, y } = this.findSpawn());
+      ({ x, y, level } = this.findSpawn());
     }
     const player = new Player(this.nextId++, nick, x, y);
+    player.level = level; player.goodLevel = level;
     this.players.set(player.id, player);
     return player;
   }
@@ -37,8 +39,8 @@ export class World {
   }
 
   /** Спавн: з карти (якщо є вільна точка), інакше — спіраль навколо центру світу. */
-  private findSpawn(): { x: number; y: number } {
-    const free = this.map.spawns.filter((s) => !isBlocked(this.map, s.x, s.y, 1));
+  private findSpawn(): { x: number; y: number; level: number } {
+    const free = this.map.spawns.filter((s) => !isBlocked(this.map, s.x, s.y, s.level));
     if (free.length > 0) return free[Math.floor(Math.random() * free.length)]!;
 
     const b = this.map.bounds;
@@ -48,10 +50,10 @@ export class World {
       for (let a = 0; a < 16; a++) {
         const x = cx + Math.cos((a / 16) * Math.PI * 2) * r;
         const y = cy + Math.sin((a / 16) * Math.PI * 2) * r * 0.5;
-        if (!isBlocked(this.map, x, y, 1)) return { x, y };
+        if (!isBlocked(this.map, x, y, SPAWN_LEVEL)) return { x, y, level: SPAWN_LEVEL };
       }
     }
-    return { x: cx, y: cy };
+    return { x: cx, y: cy, level: SPAWN_LEVEL };
   }
 
   /** Список відчинених дверей для клієнтів. */
@@ -61,7 +63,7 @@ export class World {
 
   /**
    * Гравець хоче відчинити (open = true) або зачинити (open = false) двері id. Повертає true, якщо стан змінився.
-   * Правила: той самий поверх, гравець поряд (DOOR_REACH; по вертикалі вдвічі менше — ізометрія).
+   * Правила: той самий рівень, гравець поряд (DOOR_REACH; по вертикалі вдвічі менше — ізометрія).
    * Зачинити не можна, поки в зоні дверей (або в колізії закритих дверей) стоїть хоч один гравець: двері лишаються відчиненими.
    * Відчиняючись, двері виштовхують усіх з зони (і з-під відчиненої стулки) у найближчу вільну точку.
    * Якщо комусь нікуди відійти, двері не відчиняються: нікого не закине в стіну чи в колізію.
@@ -69,23 +71,23 @@ export class World {
   setDoor(player: Player, id: string, open: boolean): boolean {
     const door = this.map.doorsById.get(id);
     if (!door || door.isOpen === open) return false;
-    if (player.floor !== door.floor) return false;
+    if (player.level !== door.level) return false;
     if (Math.hypot(player.x - door.cx, (player.y - door.cy) * 2) > DOOR_REACH) return false;
-    const onFloor = [...this.players.values()].filter((p) => p.floor === door.floor);
+    const onLevel = [...this.players.values()].filter((p) => p.level === door.level);
     if (!open) {
-      if (onFloor.some((p) => footInShapes(door.zone, p.x, p.y) || footInShapes(door.closed, p.x, p.y))) return false;
+      if (onLevel.some((p) => footInPolys(door.zone, p.x, p.y) || footInPolys(door.closed, p.x, p.y))) return false;
       door.isOpen = false;
     } else {
       // Спершу відчиняємо «умовно» і шукаємо місце для кожного, хто в зоні чи під стулкою. Не знайшлось комусь — скасовуємо.
       door.isOpen = true;
       const moves: { p: Player; x: number; y: number }[] = [];
-      for (const p of onFloor) {
-        if (!footInShapes(door.zone, p.x, p.y) && !footInShapes(door.open, p.x, p.y)) continue;
+      for (const p of onLevel) {
+        if (!footInPolys(door.zone, p.x, p.y) && !footInPolys(door.open, p.x, p.y)) continue;
         const spot = this.findFreeSpot(door, p.x, p.y);
         if (!spot) { door.isOpen = false; return false; }
         moves.push({ p, ...spot });
       }
-      for (const { p, x, y } of moves) { p.x = x; p.y = y; }
+      for (const { p, x, y } of moves) { p.x = x; p.y = y; p.goodX = x; p.goodY = y; p.goodLevel = door.level; }
     }
     this.onDoorsChanged?.();
     return true;
@@ -105,7 +107,7 @@ export class World {
       for (let i = 0; i < STEPS; i++) {
         const c = Math.cos((i / STEPS) * Math.PI * 2), s = Math.sin((i / STEPS) * Math.PI * 2);
         const nx = x + c * r, ny = y + s * r * 0.5; // ізометрія: по y вдвічі коротше
-        if (isBlocked(this.map, nx, ny, door.floor) || footInShapes(door.zone, nx, ny)) continue;
+        if (isBlocked(this.map, nx, ny, door.level) || footInPolys(door.zone, nx, ny)) continue;
         const dot = c * ax + s * ay;
         if (dot > bestDot) { bestDot = dot; best = { x: nx, y: ny }; }
       }
@@ -131,7 +133,7 @@ export class World {
         nick: p.nick,
         x: Math.round(p.x * 10) / 10,
         y: Math.round(p.y * 10) / 10,
-        floor: p.floor,
+        level: p.level,
         dir: p.dir,
         mv: p.moving,
       });

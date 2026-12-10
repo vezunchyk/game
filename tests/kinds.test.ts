@@ -81,11 +81,11 @@ export function run(): void {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "buildmap-"));
   const png = makePng(40, 80, wall(0.5));
   const map = {
-    name: "тест", cellSize: 64, gridType: "iso",
+    version: 6, name: "тест", cellSize: 64, gridType: "iso",
     tileFolders: [{ id: "x", name: "Невідома папка", parentId: null }],
     tiles: { t1: { name: "a", dataURL: "data:image/png;base64," + png.toString("base64"), folderId: "x", pivotX: 0.5, pivotY: 1 } },
-    placements: [{ id: "p1", tileId: "t1", x: 0, y: 0, z: 1 }],
-    collisions: [], layers: [],
+    placements: [{ id: "p1", tileId: "t1", x: 0, y: 0, z: 1, layerId: "l" }],
+    collisions: [], layers: [{ id: "l", name: "стіни", visible: true, level: 1 }],
   };
   const mapFile = path.join(tmp, "map.json");
   fs.writeFileSync(mapFile, JSON.stringify(map));
@@ -99,22 +99,23 @@ export function run(): void {
 
   const soft = execFileSync(process.execPath, [path.resolve("scripts/build-map.mjs"), mapFile], { cwd: tmp, stdio: "pipe", env: { ...process.env, STRICT_KINDS: "" } }).toString();
   assert.match(soft, /ПОПЕРЕДЖЕННЯ/, "невідома папка — попередження, а не зупинка");
-  const softBuilt = JSON.parse(fs.readFileSync(path.join(tmp, "public/assets/map.json"), "utf8"));
-  assert.equal(softBuilt.format, 9);
-  assert.ok(softBuilt.project.tiles.t1.w === 40, "ядро отримує розмір картинки тайла");
+  assert.match(soft, /взято вид «prop»/, "тайл без відомої папки отримує вид за замовчуванням");
+  const softServer = JSON.parse(fs.readFileSync(path.join(tmp, "data/server-map.json"), "utf8"));
+  assert.equal(softServer.collisions.length, 0, "вид prop — без автоколізії");
 
   // ...а з відомою папкою збирається (+ дві плитки землі далеко одна від одної, щоб межі світу були просторі)
   map.tileFolders[0]!.name = "Стіни";
   map.tileFolders.push({ id: "g", name: "Ромби", parentId: null });
   (map.tiles as any).t2 = { name: "земля", dataURL: "data:image/png;base64," + makePng(64, 33, () => true).toString("base64"), folderId: "g", pivotX: 0.5, pivotY: 0.5 };
-  map.placements.push({ id: "g1", tileId: "t2", x: -600, y: -600, z: 1 }, { id: "g2", tileId: "t2", x: 600, y: 600, z: 1 });
+  map.placements.push({ id: "g1", tileId: "t2", x: -600, y: -600, z: 1, layerId: "l" }, { id: "g2", tileId: "t2", x: 600, y: 600, z: 1, layerId: "l" });
   fs.writeFileSync(mapFile, JSON.stringify(map));
-  execFileSync(process.execPath, [path.resolve("scripts/build-map.mjs"), mapFile], { cwd: tmp, stdio: "pipe" });
-  const built = JSON.parse(fs.readFileSync(path.join(tmp, "public/assets/map.json"), "utf8"));
-  assert.equal(built.placements.length, 3);
+  const okOut = execFileSync(process.execPath, [path.resolve("scripts/build-map.mjs"), mapFile], { cwd: tmp, stdio: "pipe" }).toString();
+  assert.doesNotMatch(okOut, /не вдалося визначити вісь/, "вісь стіни визначено за картинкою");
+  const builtServer = JSON.parse(fs.readFileSync(path.join(tmp, "data/server-map.json"), "utf8"));
+  assert.ok(builtServer.collisions.length > 0 && builtServer.collisions.every((c: { level: number }) => c.level === 1), "стіна дала автоколізію на рівні свого шару");
 
   // 4. Автоколізія стіни: смуга ЗА лінією основи, перед нею вільно, за кінцем тайла вільно
-  // Тайл 40x80, pivot (0.5, 1) стоїть ногами в (0, 0): лівий верхній кут (-20, -80); земля під ним — за картинкою.
+  // Точка землі: лівий верхній кут тайла (якір 0,0; pivot 0.5, 1 -> -20, -80) + точка основи за картинкою
   const gp = groundPoint(decodePng(png), 40);
   const [gx, gy] = [-20 + gp.bx, -80 + gp.by];
   const s0 = gy - gx / 2, t0 = gy + gx / 2;

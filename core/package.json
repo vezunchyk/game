@@ -1,1 +1,0 @@
-{ "type": "commonjs", "private": true, "description": "TileWeaver core: спільне ядро малювання (без DOM). UMD: працює і як <script>, і як require()." }

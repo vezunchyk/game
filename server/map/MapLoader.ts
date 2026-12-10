@@ -1,76 +1,122 @@
 // ============================================================================
 // server/map/MapLoader.ts
-// Завантажує серверну частину карти (data/server-map.json): межі, спавни, двері та індекс колізій для core/movement.js.
-// Колізії, зони переходів між поверхами і колізії кадрів дверей лежать у ТОМУ Ж форматі, що в експорті редактора —
-// рахує їх лише ядро (TWMove). Картинок тут немає — сервер їх не потребує.
+// Завантажує серверну частину карти: межі, колізії, переходи між рівнями, маску підлоги, спавни, двері.
+// Усе — за РІВНЯМИ шарів редактора (level). Картинок тут немає — сервер їх не потребує.
 // ============================================================================
 import fs from "node:fs";
-import { TWMove, type CoreCollision, type MapPlacement } from "../../shared/core.js";
+import { SPAWN_LEVEL } from "../../shared/constants.js";
 
-/** Двері: стан (спільний для всіх гравців) + зона. Колізію кадрів дає редактор і рахує ядро (кадр 0 — закриті, 1 — відчинені). */
+/** Один суцільний багатокутник-перешкода. */
+export interface Poly {
+  /** Рівень, на якому діє ця колізія. */
+  level: number;
+  /** Вершини [x, y, x, y, ...] у вигляді плоского масиву (швидше для перебору). */
+  pts: number[];
+  /** Габаритний прямокутник — швидко відсіює полігони, які точно не підходять. */
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+/**
+ * Зона переходу між рівнями (floorTransition з редактора), як у «Перегляді»: зони йдуть ПАРАМИ —
+ * «level -> toLevel» і впритик до неї «toLevel -> level». Правило зміни рівня — Movement.updateLevel.
+ */
+export interface Transition extends Poly {
+  id: string;
+  /** Рівень, куди веде зона. */
+  toLevel: number;
+}
+
+/** Ромб підлоги поверху групи 2+: на рівні, де такі є, гравець стоїть лише в них (або в зоні переходу; див. isBlocked). */
+export interface FloorTile { level: number; cx: number; cy: number; hw: number; hh: number; }
+
+/** Двері: колізії кадрів (закриті/відчинені — по кілька багатокутників) з редактора і зона дверей; стан спільний для всіх гравців. */
 export interface Door {
   /** Стабільний id (id розміщення з редактора): за ним зберігається стан між перезапусками. */
   id: string;
-  floor: number;
+  level: number;
   /** Центр дверей — від нього міряється відстань «гравець поряд». */
   cx: number;
   cy: number;
-  /** Колізія кадру 1 (закриті двері) — лише щоб знати, хто стоїть у проході. */
-  closed: CoreCollision[];
+  /** Колізія кадру 1 (закриті двері). */
+  closed: Poly[];
   /** Колізія кадру 2 (відчинені двері). */
-  open: CoreCollision[];
+  open: Poly[];
   /** Зона дверей (область «двері» з редактора): поки в ній хтось стоїть, двері не зачиняються; відчиняючись, вони виштовхують усіх з неї. */
-  zone: CoreCollision[];
+  zone: Poly[];
   isOpen: boolean;
 }
 
-export interface Bounds { minX: number; minY: number; maxX: number; maxY: number; }
+export interface Bounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
 
 export interface GameMap {
   name: string;
   bounds: Bounds;
-  /** Індекс для core/movement.js (TWMove.makeIndex): суцільні колізії по поверхах, зони переходів, колізії кадрів дверей. */
-  index: unknown;
-  /** Скільки суцільних колізій і зон переходів у карті (для журналу). */
-  stats: { solids: number; transitions: number };
+  collisions: Poly[];
+  /** Колізії, розкладені по рівнях: byLevel.get(n) — лише ті, що діють на рівні n. */
+  byLevel: Map<number, Poly[]>;
+  transitions: Transition[];
+  floorMask: FloorTile[];
   /** Точки спавну, задані в редакторі. Якщо порожньо — сервер шукає вільне місце сам. */
-  spawns: { x: number; y: number }[];
+  spawns: { x: number; y: number; level: number }[];
   doors: Door[];
   doorsById: Map<string, Door>;
-  /** Кадр розміщення для ядра: двері відчинені -> 1, зачинені -> 0. */
-  frameOf: (placementId: string) => number;
+  /** Двері, розкладені по рівнях (колізія дверей діє лише на своєму рівні). */
+  doorsByLevel: Map<number, Door[]>;
 }
 
-interface RawDoor { id: string; floor: number; cx: number; cy: number; zone: { x: number; y: number }[][]; }
-interface RawFrameCollision extends CoreCollision { placementId: string; frame: number; }
-export interface RawServerMap {
-  name: string;
-  bounds: Bounds;
-  spawns?: { x: number; y: number }[];
-  collisions: CoreCollision[];
-  frameCollisions?: RawFrameCollision[];
-  placements?: MapPlacement[];
-  tiles?: Record<string, { frames?: unknown[] }>;
-  doors?: RawDoor[];
+function toPoly(c: { pts: [number, number][] }, level: number): Poly {
+  const pts: number[] = [];
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const [x, y] of c.pts) {
+    pts.push(x, y);
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+  }
+  return { level, pts, minX, minY, maxX, maxY };
 }
 
-export function buildMap(raw: RawServerMap): GameMap {
-  const frames = raw.frameCollisions ?? [];
-  const doors: Door[] = (raw.doors ?? []).map((d) => ({
-    id: d.id, floor: d.floor, cx: d.cx, cy: d.cy, isOpen: false,
-    closed: frames.filter((c) => c.placementId === d.id && c.frame === 0),
-    open: frames.filter((c) => c.placementId === d.id && c.frame === 1),
-    zone: d.zone.map((pts): CoreCollision => ({ shape: "poly", pts })),
-  }));
-  const doorsById = new Map<string, Door>(doors.map((d) => [d.id, d]));
-  const index = TWMove.makeIndex({ collisions: raw.collisions, placements: raw.placements ?? [], frameCollisions: frames, tiles: raw.tiles ?? {} });
-  return {
-    name: raw.name, bounds: raw.bounds, index, spawns: raw.spawns ?? [], doors, doorsById,
-    stats: { solids: raw.collisions.filter((c) => (c.type ?? "solid") === "solid").length, transitions: raw.collisions.filter((c) => c.type === "floorTransition").length },
-    frameOf: (id) => (doorsById.get(id)?.isOpen ? 1 : 0),
-  };
+function groupBy<T extends { level: number }>(list: T[]): Map<number, T[]> {
+  const m = new Map<number, T[]>();
+  for (const it of list) {
+    if (!m.has(it.level)) m.set(it.level, []);
+    m.get(it.level)!.push(it);
+  }
+  return m;
 }
 
 export function loadMap(file: string): GameMap {
-  return buildMap(JSON.parse(fs.readFileSync(file, "utf8")) as RawServerMap);
+  const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (raw.stairs !== undefined || (raw.collisions ?? []).some((c: { floor?: unknown }) => c.floor !== undefined)) {
+    // Карта зібрана старою збіркою (поверхи замість рівнів) — жодного режиму сумісності.
+    throw new Error(`${file}: стара серверна карта (поверхи). Перезбери карту: npm run build-map -- map-src/map.json`);
+  }
+  const collisions: Poly[] = raw.collisions.map((c: { pts: [number, number][]; level: number }) => toPoly(c, c.level));
+  const transitions: Transition[] = (raw.transitions ?? []).map(
+    (t: { id: string; pts: [number, number][]; level: number; toLevel: number }) => ({ ...toPoly(t, t.level), id: t.id, toLevel: t.toLevel }),
+  );
+  const floorMask: FloorTile[] = (raw.floorMask ?? []).map(
+    ([level, cx, cy, hw, hh]: [number, number, number, number, number]) => ({ level, cx, cy, hw, hh }),
+  );
+  const doors: Door[] = (raw.doors ?? []).map(
+    (d: { id: string; level: number; cx: number; cy: number; closed: [number, number][][]; open: [number, number][][]; zone: [number, number][][] }) => ({
+      id: d.id, level: d.level, cx: d.cx, cy: d.cy,
+      closed: d.closed.map((pts) => toPoly({ pts }, d.level)),
+      open: d.open.map((pts) => toPoly({ pts }, d.level)),
+      zone: d.zone.map((pts) => toPoly({ pts }, d.level)),
+      isOpen: false,
+    }),
+  );
+  const spawns = (raw.spawns ?? []).map((s: { x: number; y: number; level?: number }) => ({ x: s.x, y: s.y, level: Number.isFinite(s.level) ? s.level! : SPAWN_LEVEL }));
+  return {
+    name: raw.name, bounds: raw.bounds, collisions, byLevel: groupBy(collisions), transitions, floorMask, spawns,
+    doors, doorsById: new Map<string, Door>(doors.map((d) => [d.id, d])), doorsByLevel: groupBy(doors),
+  };
 }

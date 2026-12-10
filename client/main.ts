@@ -3,7 +3,7 @@
 // Точка входу клієнта: екран входу -> підключення -> ігровий цикл малювання.
 // Клієнт НІЧОГО не вирішує: шле наміри, малює те, що прислав сервер.
 // ============================================================================
-import { DOOR_REACH } from "../shared/constants.js";
+import { DOOR_REACH, SPAWN_LEVEL } from "../shared/constants.js";
 import type { ErrorCode, ServerMsg } from "../shared/protocol.js";
 import { InputController } from "./input/InputController.js";
 import { Joystick } from "./input/Joystick.js";
@@ -33,7 +33,7 @@ declare const __BUILD_ID__: string;
 // Мала мітка збірки в куті екрана (видно і в грі, і на скріншоті) — щоб одразу бачити, яка версія клієнта працює.
 {
   const tag = document.createElement("div");
-  tag.textContent = __BUILD_ID__ + " · map v9 · core · двері";
+  tag.textContent = __BUILD_ID__ + " · map v8 · шар/z/y · двері";
   tag.style.cssText = "position:fixed;left:6px;bottom:4px;z-index:50;font:10px monospace;color:#fff;opacity:.55;pointer-events:none";
   document.body.appendChild(tag);
   $("login-status").textContent = "збірка: " + __BUILD_ID__;
@@ -48,7 +48,7 @@ const input = new InputController(conn, joystick, keyboard);
 
 let myId = -1;
 let nickForToken = "";
-let debugCollisions: { floor: number; transition: boolean; pts: number[][] }[] = [];
+let debugCollisions: number[][][] = [];
 
 // ---------- Двері: кнопка-значок у куті екрана, зʼявляється лише поряд з дверима ----------
 const ICON_OPEN = '<svg viewBox="0 0 32 32" width="34" height="34"><path d="M7 4h12l6 3v21H7z" fill="none" stroke="#e8edd8" stroke-width="2" stroke-linejoin="round"/><path d="M12 8l7-2v20l-7 2z" fill="#e8edd8" opacity=".85"/><circle cx="17" cy="17" r="1.3" fill="#2a3020"/></svg>';
@@ -136,11 +136,8 @@ function frame(): void {
   const scale = Math.max(1, Math.round(pickZoom(window.innerWidth) * dpr));
   const viewW = canvas.width / scale;
   const viewH = canvas.height / scale;
-  // Камера стежить за персонажем там, де його видно: ноги в клітинці, підняті на поверх (ядро: actorDrawPos).
-  const myFloor = me?.floor ?? 1;
-  const myScreen = me ? map.drawPos(me.x, me.y, myFloor) : { x: 0, y: 0 };
-  const camX = Math.round(myScreen.x) - Math.floor(viewW / 2);
-  const camY = Math.round(myScreen.y) - 32 - Math.floor(viewH / 2);
+  const camX = (me?.x ?? 0) - Math.floor(viewW / 2);
+  const camY = (me?.y ?? 0) - 32 - Math.floor(viewH / 2);
 
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "#0b0d0a";
@@ -150,33 +147,32 @@ function frame(): void {
 
   const view: View = { left: camX - 8, top: camY - 8, right: camX + viewW + 8, bottom: camY + viewH + 8 };
 
-  // Карта і персонажі: порядок малювання віддає ядро (core/scene.js) — персонаж у ньому звичайний елемент зі своїм поверхом.
-  // Двері поряд (лише на поверсі гравця) -> кнопка в куті.
-  setDoorButton(me ? map.nearestDoor(me.x, me.y, myFloor, DOOR_REACH) : null);
-  map.draw(ctx, view, now, { x: me?.x ?? 0, y: me?.y ?? 0, floor: myFloor }, players.map((p) => ({
-    x: p.x, y: p.y, floor: p.floor || 1,
-    draw: (sx: number, sy: number) => chars.draw(ctx, { ...p, x: sx, y: sy }, now, p.id === myId),
+  // Карта і персонажі: рівень шару -> тег -> y (shared/sort.js, як у редакторі). Персонаж — стоячий елемент свого рівня за y ніг.
+  const myLevel = me?.level ?? SPAWN_LEVEL;
+  // Двері поряд (лише на рівні гравця) -> кнопка в куті.
+  setDoorButton(me ? map.nearestDoor(me.x, me.y, myLevel, DOOR_REACH) : null);
+  map.draw(ctx, view, now, { x: me?.x ?? 0, y: me?.y ?? 0, level: myLevel }, players.map((p) => ({
+    x: p.x, y: p.y, level: p.level,
+    draw: () => chars.draw(ctx, p, now, p.id === myId),
   })));
 
   if (debug) { map.drawDebug(ctx, view); drawDebug(view, me ?? null); }
   requestAnimationFrame(frame);
 }
 
-/** ?debug у адресі: червоні контури колізій (сині — зони переходів між поверхами) поверх карти, піднятих на свій поверх. */
-function drawDebug(_v: View, me: { x: number; y: number; floor?: number } | null): void {
+/** ?debug у адресі: червоні контури колізій поверх карти (перевірити, що все збігається). */
+function drawDebug(_v: View, me: { x: number; y: number; level: number } | null): void {
   ctx.font = "5px monospace";
   if (me) {
-    // Позиція ніг (клітинка) і поверх. Жовті крапки на карті — точки прив'язки тайлів (за ними сортується).
-    const at = map.drawPos(me.x, me.y, me.floor ?? 1);
+    // Позиція ніг і поверх. Жовті крапки на карті — точки опори тайлів (за ними сортується).
     ctx.fillStyle = "#0f0";
-    ctx.fillText(`me ${Math.round(me.x)},${Math.round(me.y)} f${me.floor ?? 1}`, at.x - 40, at.y + 14);
+    ctx.fillText(`me ${Math.round(me.x)},${Math.round(me.y)} L${me.level}`, me.x - 40, me.y + 14);
   }
+  ctx.strokeStyle = "rgba(255,0,0,0.9)";
   ctx.lineWidth = 1;
-  for (const c of debugCollisions) {
-    const lift = map.liftOf(c.floor);
-    ctx.strokeStyle = c.transition ? "rgba(60,140,255,0.95)" : "rgba(255,0,0,0.9)";
+  for (const poly of debugCollisions) {
     ctx.beginPath();
-    c.pts.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x!, y! - lift) : ctx.lineTo(x!, y! - lift)));
+    poly.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x!, y!) : ctx.lineTo(x!, y!)));
     ctx.closePath();
     ctx.stroke();
   }

@@ -28,7 +28,7 @@ export interface MsgInput {
   dy: number;
 }
 
-/** Відчинити (open: true) або зачинити (open: false) двері id. Сервер перевіряє поверх і відстань; клієнт нічого не вирішує. */
+/** Відчинити (open: true) або зачинити (open: false) двері id. Сервер перевіряє рівень і відстань; клієнт нічого не вирішує. */
 export interface MsgDoor {
   t: "door";
   id: string;
@@ -59,7 +59,7 @@ export interface PlayerState {
   nick: string;
   x: number;
   y: number;
-  floor: number; // поверх (1, 2, 3...). x, y — НОГИ у координатах клітинки (площина землі); піднімає на поверх малювання (core: actorDrawPos)
+  level: number; // рівень (шару редактора): -1, 0, 1, 2... — порядок малювання і колізії
   dir: number; // Dir
   mv: boolean; // true — іде (грає анімація ходьби)
 }

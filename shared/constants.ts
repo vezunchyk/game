@@ -19,6 +19,13 @@ export const ISO_Y_SCALE = 0.5;
 /** Мертва зона джойстика: менший нахил вважається "стою". */
 export const INPUT_DEADZONE = 0.15;
 
+/** Розмір "ніг" персонажа для колізій (півосі еліпса, екранні пікселі): еліпс 16×8, як FOOT у редакторі (shared/game-core.js). */
+export const FOOT_RADIUS_X = 8;
+export const FOOT_RADIUS_Y = 4;
+
+/** Рівень (шару редактора), на якому з'являється гравець, якщо точка спавну не каже інакше. Такий самий у scripts/build-map.mjs. */
+export const SPAWN_LEVEL = 1;
+
 /** Розмір одного кадру спрайт-листа і кількість кадрів ходьби в рядку. */
 export const SPRITE_W = 48;
 export const SPRITE_H = 64;
