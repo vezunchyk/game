@@ -34,7 +34,7 @@ function makeMap(doors: Door[], walls: Poly[] = [], bounds = { minX: -1000, minY
   for (const d of doors) { if (!doorsByLevel.has(d.level)) doorsByLevel.set(d.level, []); doorsByLevel.get(d.level)!.push(d); }
   const byLevel = new Map<number, Poly[]>();
   for (const w of walls) { if (!byLevel.has(w.level)) byLevel.set(w.level, []); byLevel.get(w.level)!.push(w); }
-  return { name: "t", bounds, collisions: walls, byLevel, transitions: [], floorMask: [], spawns: [],
+  return { name: "t", bounds, collisions: walls, byLevel, transitions: [], spawns: [],
     doors, doorsById: new Map(doors.map((d) => [d.id, d])), doorsByLevel };
 }
 function player(world: World, x: number, y: number, level = 1): Player {

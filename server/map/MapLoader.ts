@@ -30,7 +30,6 @@ export interface Transition extends Poly {
 }
 
 /** Ромб підлоги поверху групи 2+: на рівні, де такі є, гравець стоїть лише в них (або в зоні переходу; див. isBlocked). */
-export interface FloorTile { level: number; cx: number; cy: number; hw: number; hh: number; }
 
 /** Двері: колізії кадрів (закриті/відчинені — по кілька багатокутників) з редактора і зона дверей; стан спільний для всіх гравців. */
 export interface Door {
@@ -63,7 +62,6 @@ export interface GameMap {
   /** Колізії, розкладені по рівнях: byLevel.get(n) — лише ті, що діють на рівні n. */
   byLevel: Map<number, Poly[]>;
   transitions: Transition[];
-  floorMask: FloorTile[];
   /** Точки спавну, задані в редакторі. Якщо порожньо — сервер шукає вільне місце сам. */
   spawns: { x: number; y: number; level: number }[];
   doors: Door[];
@@ -102,9 +100,6 @@ export function loadMap(file: string): GameMap {
   const transitions: Transition[] = (raw.transitions ?? []).map(
     (t: { id: string; pts: [number, number][]; level: number; toLevel: number }) => ({ ...toPoly(t, t.level), id: t.id, toLevel: t.toLevel }),
   );
-  const floorMask: FloorTile[] = (raw.floorMask ?? []).map(
-    ([level, cx, cy, hw, hh]: [number, number, number, number, number]) => ({ level, cx, cy, hw, hh }),
-  );
   const doors: Door[] = (raw.doors ?? []).map(
     (d: { id: string; level: number; cx: number; cy: number; closed: [number, number][][]; open: [number, number][][]; zone: [number, number][][] }) => ({
       id: d.id, level: d.level, cx: d.cx, cy: d.cy,
@@ -116,7 +111,7 @@ export function loadMap(file: string): GameMap {
   );
   const spawns = (raw.spawns ?? []).map((s: { x: number; y: number; level?: number }) => ({ x: s.x, y: s.y, level: Number.isFinite(s.level) ? s.level! : SPAWN_LEVEL }));
   return {
-    name: raw.name, bounds: raw.bounds, collisions, byLevel: groupBy(collisions), transitions, floorMask, spawns,
+    name: raw.name, bounds: raw.bounds, collisions, byLevel: groupBy(collisions), transitions, spawns,
     doors, doorsById: new Map<string, Door>(doors.map((d) => [d.id, d])), doorsByLevel: groupBy(doors),
   };
 }

@@ -112,20 +112,23 @@ export function run(): void {
   const okOut = execFileSync(process.execPath, [path.resolve("scripts/build-map.mjs"), mapFile], { cwd: tmp, stdio: "pipe" }).toString();
   assert.doesNotMatch(okOut, /не вдалося визначити вісь/, "вісь стіни визначено за картинкою");
   const builtServer = JSON.parse(fs.readFileSync(path.join(tmp, "data/server-map.json"), "utf8"));
-  assert.ok(builtServer.collisions.length > 0 && builtServer.collisions.every((c: { level: number }) => c.level === 1), "стіна дала автоколізію на рівні свого шару");
+  assert.equal(builtServer.collisions.length, 0, "автоколізій немає: стіна без ручної колізії — прохідна (як у «Перегляді» редактора)");
+  assert.equal(builtServer.floorMask, undefined, "перевірки підлоги в карті немає");
+  assert.match(okOut, /Автоколізій НЕМАЄ/, "збірка каже, що автоколізій нема");
 
-  // 4. Автоколізія стіни: смуга ЗА лінією основи, перед нею вільно, за кінцем тайла вільно
-  // Точка землі: лівий верхній кут тайла (якір 0,0; pivot 0.5, 1 -> -20, -80) + точка основи за картинкою
+  // 4. Звіт map-uncovered.txt: стіна, що МАЛА б колізію за видом папки, а ручної нема — потрапляє у список; з ручною колізією поруч — ні
+  const report = fs.readFileSync(path.join(tmp, "map-uncovered.txt"), "utf8");
+  assert.match(report, /== рівень 1 \(\d+\) ==/, "звіт називає рівень");
+  assert.match(report, /a: /, "звіт називає тайл (a) і координати");
   const gp = groundPoint(decodePng(png), 40);
   const [gx, gy] = [-20 + gp.bx, -80 + gp.by];
-  const s0 = gy - gx / 2, t0 = gy + gx / 2;
-  const sm = loadMap(path.join(tmp, "data/server-map.json"));
-  const blocked = (ds: number, dt: number) => isBlocked(sm, t0 + dt - (s0 + ds), (s0 + ds + t0 + dt) / 2, 1);
-  assert.ok(blocked(-3, 0), "у товщі стіни — зайнято");
-  assert.ok(blocked(3, 0), "впритул перед лінією основи ноги вже торкаються смуги");
-  assert.ok(!blocked(12, 0), "перед стіною вільно");
-  assert.ok(!blocked(-20, 0), "за стіною (поза товщиною) вільно");
-  assert.ok(blocked(-3, 15) && !blocked(-3, 40), "смуга лише вздовж тайла, за його кінцем вільно");
+  (map as any).collisions = [{ id: "c1", shape: "rect", type: "solid", level: 1, x0: gx - 30, y0: gy - 10, x1: gx + 30, y1: gy + 10 }];
+  fs.writeFileSync(mapFile, JSON.stringify(map));
+  execFileSync(process.execPath, [path.resolve("scripts/build-map.mjs"), mapFile], { cwd: tmp, stdio: "pipe" });
+  const covered = JSON.parse(fs.readFileSync(path.join(tmp, "data/server-map.json"), "utf8"));
+  assert.equal(covered.collisions.length, 1, "лише намальована колізія");
+  assert.doesNotMatch(fs.readFileSync(path.join(tmp, "map-uncovered.txt"), "utf8"), /a: /, "поруч є ручна колізія — у звіт не потрапляє");
+  assert.ok(isBlocked(loadMap(path.join(tmp, "data/server-map.json")), gx, gy, 1), "намальована колізія блокує");
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log("kinds: OK");
 }

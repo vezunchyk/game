@@ -218,9 +218,8 @@ const listIdx = new Map(list.map((p, i) => [p, i])); // n з sort.js: номер
 
 const placements = [];
 const doors = [];      // { id, level, cx, cy, closed, open, zone }
-const floorMask = [];  // [level, cx, cy, hw, hh] — підлога поверхів групи 2+
 const buildingByName = new Map(); // назва групи -> { name, floors: { поверх: [[cx, cy, hw, hh, level], ...] } }
-const autoPolys = [];  // { id, level, pts }
+const autoPolys = [];  // НЕ йдуть у гру: лише для звіту, що б автоколізія тримала, а ти не намалював ({ tile, level, pts })
 const warnedNoCollision = new Set();
 const levelsWithTiles = new Set();
 const groupLevels = new Map(); // група -> { roof: [рівні], other: [рівні] }
@@ -247,7 +246,6 @@ for (const p of ordered) {
     if (isGround) {
       const cx = (box.x0 + box.x1) / 2, cy = box.y0 + 16.5, hw = (box.x1 - box.x0) / 2;
       (buildingByName.get(p.group).floors[gf] ||= []).push([cx, cy, hw, 16.5, level]);
-      if (gf >= 2) floorMask.push([level, cx, cy, hw, 16.5]);
     }
   }
   const bIdx = p.group ? [...buildingByName.keys()].indexOf(p.group) + 1 : 0;
@@ -275,12 +273,12 @@ for (const p of ordered) {
     const gy = y0 + b.gby;
     if (p.flipX) gx = 2 * pvx - gx; // віддзеркалення навколо pivot, як при малюванні
     if (b.kind === "pillar") {
-      autoPolys.push({ id: `auto:${p.id ?? p.tileId}`, level, pts: pillarPoly(gx, gy, (cc.pillar || { radius: 5 }).radius) });
+      autoPolys.push({ tile: t.name ?? p.tileId, level, pts: pillarPoly(gx, gy, (cc.pillar || { radius: 5 }).radius) });
     } else {
       if (!b.axis && !b.ha[0] && !b.ha[1]) warnedNoCollision.add(`${p.tileId} «${t.name ?? ""}»`);
       const halves = b.axis ? [b.axis, b.axis] : b.ha;
       wallBands(gx, gy, b.fw0, halves, !!p.flipX, (cc[b.kind] || { thickness: 8 }).thickness).forEach((pts, i) =>
-        autoPolys.push({ id: `auto:${p.id ?? p.tileId}:${i}`, level, pts }));
+        autoPolys.push({ tile: t.name ?? p.tileId, level, pts }));
     }
   }
 
@@ -322,8 +320,8 @@ for (const c of raw.collisions || []) {
   const pts = shapePts(c);
   if (pts) collisions.push({ id: c.id, level: levelOfColl(c), pts });
 }
-collisions.push(...autoPolys);
-{ // однакові багатокутники (ручні й авто) — зайве: лишаємо перший
+// Автоколізій НЕМАЄ: гра колізить лише тим, що намальовано в редакторі (як «Перегляд»): ручні solid-колізії + колізії кадрів дверей + зони переходів.
+{ // однакові багатокутники — зайве: лишаємо перший
   const seen = new Set(); let dup = 0;
   for (let i = collisions.length - 1; i >= 0; i--) {
     const k = collisions[i].level + JSON.stringify(collisions[i].pts.map(([x, y]) => [Math.round(x * 10), Math.round(y * 10)]));
@@ -349,7 +347,6 @@ if (missingTiles.size) warnings.push(`${[...missingTiles.values()].reduce((a, b)
 if (hiddenCount) warnings.push(`${hiddenCount} розміщень з прихованих шарів (visible: false) — у гру не потрапили`);
 if (unknownTags.size) warnings.push(`теги, яких не знає ні shared/sort.js, ні map-src/tags.json (ігноруються): ${[...unknownTags].join(", ")}`);
 if (dupPlacements) warnings.push(`${dupPlacements} розміщень — дубль того самого тайла в тій самій точці (пропущено)`);
-for (const n of warnedNoCollision) warnings.push(`тайл ${n}: не вдалося визначити форму низу — колізії не створено`);
 for (const [g, gl] of groupLevels) {
   if (gl.roof.length && gl.other.length && Math.min(...gl.roof) <= Math.max(...gl.other)) {
     warnings.push(`будинок «${g}»: дах на рівні ${Math.min(...gl.roof)}, а не-дах має рівень ${Math.max(...gl.other)} — дах не вищий за решту будинку`);
@@ -366,7 +363,19 @@ if (!spawns.length) warnings.push(`у карті нема точок спавн�
 
 const levelsUsed = [...levelsWithTiles].sort((a, b) => a - b);
 console.log(`Рівні з тайлами: ${levelsUsed.join(", ") || "—"}`);
-console.log(`Автоколізій: ${autoPolys.length}; дверей: ${doors.length}`);
+{ // Звіт: де стіна/огорожа/стовп МАЛИ Б колізію (за видом папки), а ручної колізії поруч нема — це місця, які тепер прохідні
+  const pip = (x, y, pts) => { let r = false; for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) { const [xi, yi] = pts[i], [xj, yj] = pts[j]; if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) r = !r; } return r; };
+  const dseg = (x, y, [ax, ay], [bx, by]) => { const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy || 1; const t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l2)); return Math.hypot(x - (ax + t * dx), y - (ay + t * dy)); };
+  const near = (x, y, c) => pip(x, y, c.pts) || c.pts.some((q, i) => dseg(x, y, q, c.pts[(i + 1) % c.pts.length]) <= 12);
+  const open = autoPolys.filter((a) => {
+    const cx = a.pts.reduce((s, q) => s + q[0], 0) / a.pts.length, cy = a.pts.reduce((s, q) => s + q[1], 0) / a.pts.length;
+    return !collisions.some((c) => c.level === a.level && near(cx, cy, c));
+  });
+  const byLvl = {};
+  for (const a of open) (byLvl[a.level] ||= []).push(`${a.tile}: ${Math.round(a.pts.reduce((s, q) => s + q[0], 0) / a.pts.length)}, ${Math.round(a.pts.reduce((s, q) => s + q[1], 0) / a.pts.length)}`);
+  fs.writeFileSync("map-uncovered.txt", `Місця, де стіна/огорожа/стовп (за видом папки) МАЛИ БИ колізію, а твоєї ручної колізії на цьому рівні поруч (до 12 px) нема.\nТепер гра колізить лише намальованим — тут можна пройти крізь.\nФормат: рівень -> тайл: x, y центру\n\n` + Object.entries(byLvl).map(([l, a]) => `== рівень ${l} (${a.length}) ==\n` + a.join("\n")).join("\n\n") + "\n");
+  console.log(`Автоколізій НЕМАЄ (гра колізить лише намальованим). Колізій у грі: ${collisions.length}; дверей: ${doors.length}; без ручної колізії поруч: ${open.length} місць (див. map-uncovered.txt)`);
+}
 if (warnings.length) console.log(`\nПОПЕРЕДЖЕННЯ (${warnings.length}):\n` + warnings.map((w) => "  - " + w).join("\n"));
 if (errors.length) {
   console.error(`\nПОМИЛКИ (${errors.length}) — карту НЕ збудовано, старі файли гри не змінено:\n` + errors.map((e) => "  - " + e).join("\n"));
@@ -377,7 +386,7 @@ if (errors.length) {
 fs.rmSync(OUT_TILES, { recursive: true, force: true });
 fs.mkdirSync(OUT_TILES, { recursive: true });
 for (const [id, buf] of pngOut) fs.writeFileSync(path.join(OUT_TILES, `${id}.png`), buf);
-fs.writeFileSync("data/server-map.json", JSON.stringify({ name: raw.name, bounds, collisions, transitions, floorMask, spawns, doors }));
+fs.writeFileSync("data/server-map.json", JSON.stringify({ name: raw.name, bounds, collisions, transitions, spawns, doors }));
 fs.writeFileSync("public/assets/map.json", JSON.stringify({
   format: 10, name: raw.name, bounds, tiles,
   buildings: [...buildingByName.values()],
@@ -387,5 +396,5 @@ fs.writeFileSync("public/assets/map.json", JSON.stringify({
 // Для режиму ?debug у клієнті (малює колізії поверх карти). Грі НЕ потрібен.
 fs.writeFileSync("public/assets/debug-collisions.json", JSON.stringify(collisions.map((c) => c.pts)));
 
-console.log(`Карта "${raw.name}": ${placements.length} тайлів, ${Object.keys(tiles).length} картинок, ${collisions.length} колізій (по рівнях: ${JSON.stringify(collisions.reduce((a, c) => ((a[c.level] = (a[c.level] || 0) + 1), a), {}))}), ${transitions.length} зон переходу, ${floorMask.length} плиток підлоги поверхів 2+, ${spawns.length} спавнів`);
+console.log(`Карта "${raw.name}": ${placements.length} тайлів, ${Object.keys(tiles).length} картинок, ${collisions.length} колізій (по рівнях: ${JSON.stringify(collisions.reduce((a, c) => ((a[c.level] = (a[c.level] || 0) + 1), a), {}))}), ${transitions.length} зон переходу, ${spawns.length} спавнів`);
 console.log("Межі:", bounds);

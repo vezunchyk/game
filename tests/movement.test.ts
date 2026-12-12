@@ -93,12 +93,6 @@ export function run(): void {
     levels.push(srv.level);
   }
   assert.ok(levels.includes(2) && levels[levels.length - 1] === 1, "піднявся на рівень 2 і спустився на 1");
-  // 10. Маска підлоги: на рівні з плитами — лише на плитах і в зоні переходу свого рівня; на рівні без плит — скрізь
-  const masked: GameMap = { ...zMap, floorMask: [{ level: 2, cx: 0, cy: -150, hw: 64, hh: 16.5 }] };
-  assert.ok(!isBlocked(masked, 0, -150, 2), "на плиті рівня 2 можна");
-  assert.ok(!isBlocked(masked, 0, -60, 2), "у зоні переходу рівня 2 (верх сходів) можна");
-  assert.ok(isBlocked(masked, 300, 300, 2), "поза плитою рівня 2 не можна");
-  assert.ok(!isBlocked(masked, 300, 300, 1), "рівень 1 без плит — можна скрізь");
   // 11. Застряг ВСЕРЕДИНІ колізії — його виштовхує на вільне місце (раніше назавжди застрягав)
   const blob = rect(1, -30, -30, 30, 30);
   const blobMap: GameMap = { ...openMap, collisions: [blob], byLevel: new Map([[1, [blob]]]) };
