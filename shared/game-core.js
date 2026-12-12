@@ -16,7 +16,7 @@
 
   var ISO_ASYM_BASE = 64;
   var ACTOR = { actor: true };                       // маркер персонажа у списку малювання
-  var FOOT = [[0,0],[6,0],[-6,0],[0,3],[0,-3],[4.2,2.1],[-4.2,2.1],[4.2,-2.1],[-4.2,-2.1]]; // еліпс ніг 12x6
+  var FOOT = [[0,0],[6,0],[-6,0],[0,3],[0,-3],[4.2,2.1],[-4.2,2.1],[4.2,-2.1],[-4.2,-2.1]]; // еліпс ніг 12x6 (у грі менші за редакторські 16x8 — навмисно)
 
   // ---------- світ ----------
   function makeWorld(data, sizes){
@@ -63,16 +63,19 @@
     return { x: 0.5, y: 0.5 };
   }
   // Точка прив'язки тайла відносно x,y розміщення = точка на ромбі (edgeAnchorT / gridAnchor) + (ancDx, ancDy)
-  function baseAnchor(W, tile){
+  function baseAnchor(W, tile, frame){
     if(!tile) return { x:0, y:0 };
+    if(frame && frame.anchorMode) return (frame.anchorMode === 'edge' && typeof frame.edgeAnchorT === 'number') ? pointOnDiamond(W, frame.edgeAnchorT) : { x:0, y:0 };
     if(typeof tile.edgeAnchorT === 'number') return pointOnDiamond(W, tile.edgeAnchorT);
     var a = tile.gridAnchor;
     if(!a || a === 'center') return { x:0, y:0 };
     var v = diamondVertices(W), i = { top:0, right:1, bottom:2, left:3 }[a];
     return i == null ? { x:0, y:0 } : { x: Math.round(v[i].x), y: Math.round(v[i].y) };
   }
-  function anchor(W, tile){
-    var o = baseAnchor(W, tile);
+  // frame — кадр із tile.frames зі своєю прив'язкою (anchorMode/edgeAnchorT); без аргументу для тайла з кадрами береться перший
+  function anchor(W, tile, frame){
+    if(frame === undefined && hasVariableFrames(tile)) frame = tile.frames[0];
+    var o = baseAnchor(W, tile, frame);
     if(tile && (tile.ancDx || tile.ancDy)) return { x: o.x + (tile.ancDx || 0), y: o.y + (tile.ancDy || 0) };
     return o;
   }
@@ -102,7 +105,7 @@
       if(tile && tile.animFrames > 1) iw = iw / tile.animFrames;
       pv = tilePivot(tile);
     }
-    var w = iw * p.scaleX, h = ih * p.scaleY, ga = anchor(W, tile);
+    var w = iw * p.scaleX, h = ih * p.scaleY, ga = hasVariableFrames(tile) ? anchor(W, tile, frameAt(tile, frameIdx || 0)) : anchor(W, tile);
     var ax = p.x + ga.x, ay = p.y + ga.y;
     var x0 = ax - w * pv.x, y0 = ay - h * pv.y;
     return { x0:x0, y0:y0, x1:x0+w, y1:y0+h, w:w, h:h, pv:pv };
@@ -150,10 +153,15 @@
   function isGround(W, p){ return placementClass(W, p) === S.CLS.FLOOR; }
 
   // ---------- порядок малювання ----------
-  function sortY(W, p){ var t = W.tiles[p.tileId], ga = t ? anchor(W, t) : { x:0, y:0 }; return p.y + ga.y; }
-  function item(W, p, n){
+  // Лінія сортування = Y точки прив'язки ПОКАЗАНОГО кадру (у кожного кадру своя прив'язка до ромба); clock — як у drawParams/frameIndex
+  function sortY(W, p, clock){
+    var t = W.tiles[p.tileId];
+    var ga = t ? anchor(W, t, hasVariableFrames(t) ? frameAt(t, frameIndex(t, p, clock)) : undefined) : { x:0, y:0 };
+    return p.y + ga.y;
+  }
+  function item(W, p, n, clock){
     var inf = layerInfo(W, p);
-    return { p:p, cls:placementClass(W, p), level:levelOf(W, p), li:inf.li, y:sortY(W, p), n:n };
+    return { p:p, cls:placementClass(W, p), level:levelOf(W, p), li:inf.li, y:sortY(W, p, clock), n:n };
   }
   // actor = { x, y, level } — ноги персонажа і його РІВЕНЬ. Повертає масив розміщень у порядку малювання (знизу вгору)
   // з маркером GameCore.ACTOR на місці персонажа. Без actor — лише тайли.
@@ -171,15 +179,45 @@
     });
     return set;
   }
-  function drawOrder(W, list, actor){
+  function drawOrder(W, list, actor, clock){
     var inside = actor ? insideGroups(W, actor) : {}, items = [], n = 0;
     list.forEach(function(p){
       if(actor && p.group && inside[p.group] != null && (p.isRoof || floorOf(p) > inside[p.group])) return; // верхні поверхи й дах сховано
-      items.push(item(W, p, n++));
+      items.push(item(W, p, n++, clock));
     });
     if(actor) items.push({ p:ACTOR, cls:S.CLS.STAND, level:actor.level, li:1e9, y:actor.y, n:n });
     S.sortItems(items);
     return items.map(function(it){ return it.p; });
+  }
+
+  // ---------- прозорість верхніх поверхів, коли персонаж ЗА будинком ----------
+  // Персонаж «за групою»: серед тайлів ПІСЛЯ нього в порядку малювання є тайл цієї групи, що перекриває його рамку
+  // (підлоги його рівня й нижче не рахуються). Групи, у яких він стоїть УСЕРЕДИНІ, сюди не потрапляють — там діє «сховати верх».
+  // Тоді обʼєкти цієї групи ВИЩОГО за персонажа рівня й дах стають прозорими (FADE_ALPHA); решта лишається як є.
+  var FADE_ALPHA = 0.6, FADE_MS = 180, ACTOR_HALF_W = 24, ACTOR_H = 64; // рамка персонажа: ±24 по X, 64 вгору від ніг (як у «Перегляді»); actor.hw / actor.h — свої
+  // order — результат drawOrder(W, list, actor). Повертає { назваГрупи: true } для груп, ЗА якими стоїть персонаж.
+  function fadeGroups(W, order, actor, clock){
+    var out = {}, inside = insideGroups(W, actor), seen = false;
+    var hw = actor.hw || ACTOR_HALF_W, h = actor.h || ACTOR_H;
+    for(var i = 0; i < order.length; i++){
+      var p = order[i];
+      if(p === ACTOR){ seen = true; continue; }
+      if(!seen || !p.group || out[p.group] || inside[p.group] != null) continue;
+      if(placementClass(W, p) === S.CLS.FLOOR && levelOf(W, p) <= actor.level) continue;
+      var t = W.tiles[p.tileId], b = box(W, p, t ? frameIndex(t, p, clock) : 0);
+      if(b.x0 >= actor.x + hw || b.x1 <= actor.x - hw || b.y0 >= actor.y || b.y1 <= actor.y - h) continue;
+      out[p.group] = true;
+    }
+    return out;
+  }
+  // Цільова прозорість розміщення: FADE_ALPHA — якщо його група в fade і воно вище рівня персонажа (або дах), інакше 1
+  function fadeAlpha(W, p, fade, actor){
+    return (p.group && fade && fade[p.group] && (p.isRoof || levelOf(W, p) > actor.level)) ? FADE_ALPHA : 1;
+  }
+  // Плавний перехід: кроком dtMs наближає поточну прозорість cur до цільової target за FADE_MS на повний діапазон
+  function fadeStep(cur, target, dtMs){
+    var st = (1 - FADE_ALPHA) * dtMs / FADE_MS;
+    return cur < target ? Math.min(target, cur + st) : Math.max(target, cur - st);
   }
 
   // ---------- колізії ----------
@@ -201,7 +239,7 @@
     var fr = tile.frames[fi], sz = W.size[p.tileId], ih = sz && sz.h;
     if(!fr || !ih) return null;
     var ox = fr.x + fr.w * fr.pivotX, oy = ih * fr.pivotY;
-    var ga = anchor(W, tile), ax = p.x + ga.x, ay = p.y + ga.y;
+    var ga = anchor(W, tile, fr), ax = p.x + ga.x, ay = p.y + ga.y;
     var sxS = p.scaleX || 1, syS = p.scaleY || 1, skew = p.skewX || 0, fx = p.flipX ? -1 : 1, fy = p.flipY ? -1 : 1;
     var rot = (p.rotation || 0) * Math.PI / 180, cs = Math.cos(rot), sn = Math.sin(rot);
     function T(x, y){
@@ -290,6 +328,7 @@
     box: box, officialBox: officialBox, drawParams: drawParams,
     tileClass: tileClass, placementClass: placementClass, isGround: isGround,
     sortY: sortY, insideGroups: insideGroups, drawOrder: drawOrder,
+    fadeGroups: fadeGroups, fadeAlpha: fadeAlpha, fadeStep: fadeStep, FADE_ALPHA: FADE_ALPHA, FADE_MS: FADE_MS,
     pointInPoly: pointInPoly, shapeHas: shapeHas, frameCollWorld: frameCollWorld, colliders: colliders, blockedAt: blockedAt,
     moveTo: moveTo, updateLevelByZones: updateLevelByZones, step: step, actorScreenY: actorScreenY
   };

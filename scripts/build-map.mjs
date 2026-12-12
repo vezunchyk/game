@@ -2,7 +2,7 @@
 // scripts/build-map.mjs
 // Перетворює експорт TileWeaver (v6+, «рівні шарів») на файли гри:
 //   data/server-map.json        — для СЕРВЕРА: межі, колізії, переходи, маска підлоги, спавни, двері (усе з РІВНЯМИ)
-//   public/assets/map.json      — для КЛІЄНТА (format 9): тайли й розміщення, УЖЕ відсортовані в порядку малювання
+//   public/assets/map.json      — для КЛІЄНТА (format 10): тайли й розміщення, УЖЕ відсортовані в порядку малювання
 //   public/assets/tiles/*.png   — картинки тайлів (замість base64 у json)
 // Запуск:  npm run build-map -- шлях/до/tileweaver_Map.json
 //
@@ -133,9 +133,10 @@ const hiddenLayers = new Set(raw.layers.filter((l) => l.visible === false).map((
 
 // --- 1. Тайли, які реально використані на карті -----------------------------
 const usedIds = new Set(raw.placements.filter((p) => !hiddenLayers.has(p.layerId)).map((p) => p.tileId));
+const sizes = {};
+const W = G.makeWorld(raw, sizes);   // розміри картинок дописуються в sizes нижче (той самий обʼєкт)
 const tiles = {};   // для клієнта
 const build = {};   // лише для збірки (вид, вісь, точка землі)
-const sizes = {};
 for (const id of usedIds) {
   const t = raw.tiles[id];
   if (!t || typeof t.dataURL !== "string") continue;
@@ -147,7 +148,10 @@ for (const id of usedIds) {
   // Ті самі формули, що GameCore.box / drawParams: кадри різної ширини (tile.frames) зі своїм pivot, або рівна смуга animFrames.
   let fr;
   if (Array.isArray(t.frames) && t.frames.length > 1) {
-    fr = t.frames.map((f) => [f.x, f.w, -(f.w * f.pivotX), -(h * f.pivotY)]);
+    // У кожного кадру своя прив'язка до ромба (GameCore.anchor(W, t, кадр)); якір розміщення в списку = прив'язка кадру 1,
+    // тому зсув кадру i містить різницю прив'язок (як GameCore.box).
+    const a0 = G.anchor(W, t);
+    fr = t.frames.map((f) => { const ai = G.anchor(W, t, f); return [f.x, f.w, (ai.x - a0.x) - (f.w * f.pivotX), (ai.y - a0.y) - (h * f.pivotY)]; });
   } else {
     const n = t.animFrames > 1 ? Number(t.animFrames) : 1, sw = w / n, pv = G.tilePivot(t);
     fr = Array.from({ length: n }, (_, i) => [i * sw, sw, -(sw * pv.x), -(h * pv.y)]);
@@ -185,7 +189,7 @@ for (const id of usedIds) {
 }
 
 // --- 2. Розміщення -------------------------------------------------------------
-// Клієнту: [tileId, ax, ay, flags, level, cls, gf, building, door, af] — у ПОРЯДКУ МАЛЮВАННЯ (знизу вгору).
+// Клієнту: [tileId, ax, ay, flags, level, cls, gf, building, door, af, tb, ays] — у ПОРЯДКУ МАЛЮВАННЯ (знизу вгору).
 //   ax, ay   — якір (точка прив'язки тайла на карті; ay — лінія сортування)
 //   flags    — 1: flipX, 2: flipY, 4: дах
 //   level    — рівень шару; cls — клас з тега (SortRules.CLS)
@@ -193,7 +197,8 @@ for (const id of usedIds) {
 //   building — номер будинку (група з редактора, 1..), 0 = без групи
 //   door     — номер дверей (1..), 0 = не двері
 //   af       — фіксований кадр (p.animFrame), -1 = немає
-const W = G.makeWorld(raw, sizes);
+//   tb       — позиція шару*1e6 + номер: розв'язує рівність (рівень, клас, y) — потрібне, коли двері міняють свою лінію сортування
+//   ays      — лише двері: [лінія сортування закритих, відчинених]; інакше 0
 const missingTiles = new Map();
 const seenPlacement = new Set();
 let dupPlacements = 0, hiddenCount = 0;
@@ -209,6 +214,7 @@ for (const p of raw.placements) {
 }
 // Єдиний порядок малювання — з редактора (GameCore.drawOrder -> SortRules). Відносний порядок list = порядок у файлі.
 const ordered = G.drawOrder(W, list, null);
+const listIdx = new Map(list.map((p, i) => [p, i])); // n з sort.js: номер у списку (для рівності ключів)
 
 const placements = [];
 const doors = [];      // { id, level, cx, cy, closed, open, zone }
@@ -280,7 +286,11 @@ for (const p of ordered) {
 
   const flags = (p.flipX ? 1 : 0) | (p.flipY ? 2 : 0) | (p.isRoof ? 4 : 0);
   const af = p.animFrame != null && Number.isFinite(Number(p.animFrame)) ? Number(p.animFrame) | 0 : -1;
-  placements.push([p.tileId, ax, ay, flags, level, cls, gf, bIdx, doorIdx, af]);
+  // tb — рівність ключів сортування (позиція шару, потім номер): те саме, що li/n у shared/sort.js, в одному числі.
+  // ays — лише двері: лінія сортування КОЖНОГО кадру (у кожного кадру своя прив'язка; редактор сортує за показаним кадром).
+  const tb = (W.layers[p.layerId]?.li ?? 0) * 1e6 + listIdx.get(p);
+  const ays = doorIdx ? [0, 1].map((i) => p.y + G.anchor(W, t, t.frames[i]).y) : 0;
+  placements.push([p.tileId, ax, ay, flags, level, cls, gf, bIdx, doorIdx, af, tb, ays]);
   minX = Math.min(minX, box.x0); minY = Math.min(minY, box.y0);
   maxX = Math.max(maxX, box.x1); maxY = Math.max(maxY, box.y1);
 }
@@ -369,7 +379,7 @@ fs.mkdirSync(OUT_TILES, { recursive: true });
 for (const [id, buf] of pngOut) fs.writeFileSync(path.join(OUT_TILES, `${id}.png`), buf);
 fs.writeFileSync("data/server-map.json", JSON.stringify({ name: raw.name, bounds, collisions, transitions, floorMask, spawns, doors }));
 fs.writeFileSync("public/assets/map.json", JSON.stringify({
-  format: 9, name: raw.name, bounds, tiles,
+  format: 10, name: raw.name, bounds, tiles,
   buildings: [...buildingByName.values()],
   doors: doors.map((d) => ({ id: d.id, level: d.level, cx: d.cx, cy: d.cy })),
   placements,

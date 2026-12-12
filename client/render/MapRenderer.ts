@@ -19,6 +19,12 @@ const INSIDE_PAD_X = 8;
 const INSIDE_PAD_Y = 4;
 /** Поверх групи для даху (вищий за будь-який поверх), як GameCore.floorOf. */
 const ROOF_KEY = 1000;
+/** Персонаж ЗА будинком: верхні поверхи й дах стають напівпрозорими — як GameCore.fadeGroups / fadeAlpha / fadeStep. */
+const BEHIND_ALPHA = 0.6;
+const BEHIND_MS = 180;
+/** Рамка персонажа для цієї перевірки: ±24 по X, 64 вгору від ніг (GameCore.ACTOR_HALF_W / ACTOR_H). */
+const ACTOR_HALF_W = 24;
+const ACTOR_H = 64;
 
 /** Кадр тайла: [sx, sw, ox, oy] — звідки брати кадр у картинці і зсув лівого верхнього кута від якоря. */
 type Frame = [number, number, number, number];
@@ -32,8 +38,9 @@ interface TileInfo {
   loop: number;
 }
 
-/** [tileId, ax, ay, flags(1=flipX, 2=flipY, 4=дах), level, cls, gf(поверх групи, дах=1000), building(0 = немає), door(0 = немає), af(фіксований кадр, -1 = немає)] */
-export type Placement = [string, number, number, number, number, number, number, number, number, number];
+/** [tileId, ax, ay, flags(1=flipX, 2=flipY, 4=дах), level, cls, gf(поверх групи, дах=1000), building(0 = немає), door(0 = немає), af(фіксований кадр, -1 = немає),
+ *  tb(позиція шару*1e6 + номер — рівність ключів), ays(лише двері: лінія сортування кожного кадру)] */
+export type Placement = [string, number, number, number, number, number, number, number, number, number, number?, (number[] | 0)?];
 
 export interface BuildingInfo {
   name: string;
@@ -59,8 +66,14 @@ export interface View { left: number; top: number; right: number; bottom: number
 interface Item {
   img: HTMLImageElement;
   t: TileInfo;
-  /** Якір (точка прив'язки); ay — лінія сортування. */
+  /** Якір (точка прив'язки); ay — лінія сортування (у дверей змінюється зі станом: у кожного кадру своя). */
   ax: number; ay: number;
+  /** Y якоря кадру 1: від нього рахуються зсуви кадрів при малюванні (не змінюється, на відміну від ay). */
+  ay0: number;
+  /** Рівність ключів сортування (li, n з shared/sort.js в одному числі). */
+  tb: number;
+  /** Лише двері: лінія сортування кожного кадру. */
+  ays: number[] | null;
   flipX: boolean; flipY: boolean;
   level: number; cls: number;
   /** Поверх групи (ROOF_KEY — дах): разом з building визначає, коли тайл гасне. */
@@ -70,6 +83,8 @@ interface Item {
   door: number;
   /** Фіксований кадр, -1 — немає. */
   af: number;
+  /** Дах (прапорець 4). */
+  roof: boolean;
   /** Рамка кадру 1 (для відсікання за екраном), з запасом на ширші кадри. */
   x0: number; y0: number; x1: number; y1: number;
 }
@@ -79,6 +94,8 @@ interface Building {
   floors: Map<number, [number, number, number, number, number][]>;
   /** Поточна прозорість за поверхом групи (ROOF_KEY — дах). */
   alpha: Map<number, number>;
+  /** Прозорість, коли я ЗА цим будинком (1 — ні): діє на дах і поверхи вище за мій рівень. */
+  behind: number;
 }
 
 /** Хто в кадрі: персонаж (ноги) і його рівень. */
@@ -100,10 +117,11 @@ export class MapRenderer {
   private doors: DoorInfo[] = [];
   private doorOpen: boolean[] = [];
   private lastFadeTime = 0;
+  private viewerLevel = -999;
 
   async load(): Promise<void> {
     const map = (await (await fetch("/assets/map.json", { cache: "no-store" })).json()) as MapFile;
-    if (map.format !== 9) {
+    if (map.format !== 10) {
       // Клієнт і карта з різних версій — малювати нічого, інакше вийде «каша».
       const msg = "Версії не збігаються: map.json старий (format " + map.format + "), а клієнт новий. Онови всю гру з одного архіву.";
       const d = document.createElement("div");
@@ -136,8 +154,9 @@ export class MapRenderer {
       name: b.name,
       floors: new Map(Object.entries(b.floors).map(([n, d]): [number, [number, number, number, number, number][]] => [Number(n), d])),
       alpha: new Map<number, number>(),
+      behind: 1,
     }));
-    this.items = map.placements.map((p) => {
+    this.items = map.placements.map((p, idx) => {
       const t = map.tiles[p[0]]!;
       const building = p[7] ? (this.buildings[p[7] - 1] ?? null) : null;
       if (building) building.alpha.set(p[6], 1);
@@ -148,8 +167,8 @@ export class MapRenderer {
         x1 = Math.max(x1, p[1] + f[2] + f[1]); y1 = Math.max(y1, p[2] + f[3] + t.h);
       }
       return {
-        img: imgs.get(p[0])!, t, ax: p[1], ay: p[2],
-        flipX: (p[3] & 1) !== 0, flipY: (p[3] & 2) !== 0,
+        img: imgs.get(p[0])!, t, ax: p[1], ay: p[2], ay0: p[2], tb: p[10] ?? idx, ays: Array.isArray(p[11]) ? p[11] : null,
+        flipX: (p[3] & 1) !== 0, flipY: (p[3] & 2) !== 0, roof: (p[3] & 4) !== 0,
         level: p[4], cls: p[5], gf: p[6], building, door: p[8], af: p[9],
         x0: x0 - 1, y0: y0 - 1, x1: x1 + 1, y1: y1 + 1,
       };
@@ -159,7 +178,33 @@ export class MapRenderer {
   /** Сервер прислав список ВІДЧИНЕНИХ дверей (id): решта зачинені. */
   setDoors(openIds: string[]): void {
     const open = new Set(openIds);
+    const was = this.doorOpen;
     this.doorOpen = this.doors.map((d) => open.has(d.id));
+    // Як у редакторі: лінія сортування дверей — за прив'язкою ПОКАЗАНОГО кадру. Змінився стан -> двері на нове місце в списку.
+    this.doors.forEach((_d, i) => {
+      if ((was[i] === true) === this.doorOpen[i]) return;
+      for (let k = 0; k < this.items.length; k++) {
+        const it = this.items[k]!;
+        if (it.door !== i + 1 || !it.ays) continue;
+        const ay = it.ays[this.doorOpen[i] ? 1 : 0];
+        if (ay === undefined || ay === it.ay) continue;
+        this.items.splice(k, 1);
+        it.ay = ay;
+        this.items.splice(this.insertAt(it), 0, it);
+        break;
+      }
+    });
+  }
+
+  /** Куди вставити тайл у впорядкований список: ключі як SortRules.compare (рівень, клас, y, потім рівність tb). */
+  private insertAt(it: Item): number {
+    let lo = 0, hi = this.items.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1, o = this.items[mid]!;
+      const c = (o.level - it.level) || (o.cls - it.cls) || (o.ay - it.ay) || (o.tb - it.tb);
+      if (c <= 0) lo = mid + 1; else hi = mid;
+    }
+    return lo;
   }
 
   /** Найближчі двері на рівні level, до яких можна дотягнутись (відстань до центру; по вертикалі вдвічі менше — ізометрія). */
@@ -216,22 +261,60 @@ export class MapRenderer {
 
   /** Прозорість тайла: лише тайли будинку (з групою), і лише ті, що вище за мій поверх групи, або дах. */
   private alphaOf(it: Item): number {
-    return it.building ? (it.building.alpha.get(it.gf) ?? 1) : 1;
+    const b = it.building;
+    if (!b) return 1;
+    const behind = (it.roof || it.level > this.viewerLevel) ? b.behind : 1;
+    return (b.alpha.get(it.gf) ?? 1) * behind;
   }
 
-  /** Плавно змінює прозорість будинків: ноги в ромбі підлоги будинку на моєму рівні — поверхи вище за цей і дах гаснуть. */
+  /** Поверх групи під ногами глядача (найвищий, як у редакторі); -1 — я не в цьому будинку. */
+  private insideFloor(b: Building, viewer: Viewer): number {
+    let inside = -1;
+    for (const [gf, list] of b.floors) {
+      if (gf === ROOF_KEY || gf <= inside) continue;
+      if (list.some(([cx, cy, hw, hh, lv]) => lv === viewer.level &&
+        Math.abs(viewer.x - cx) / (hw + INSIDE_PAD_X) + Math.abs(viewer.y - cy) / (hh + INSIDE_PAD_Y) <= 1)) inside = gf;
+    }
+    return inside;
+  }
+
+  /** Будинки, ЗА якими стоїть глядач — як GameCore.fadeGroups: після нього в порядку малювання є тайл групи, що перекриває його рамку. */
+  private behindBuildings(viewer: Viewer, now: number): Set<Building> {
+    const out = new Set<Building>();
+    const inside = new Set(this.buildings.filter((b) => this.insideFloor(b, viewer) >= 0));
+    for (let i = this.slotOf(viewer.level, viewer.y); i < this.items.length; i++) {
+      const it = this.items[i]!, b = it.building;
+      if (!b || out.has(b) || inside.has(b)) continue;
+      if (it.cls === SortRules.CLS.FLOOR && it.level <= viewer.level) continue; // підлоги його рівня й нижче не рахуються
+      const [, sw, ox, oy] = it.t.fr[this.frameOf(it, now)]!;
+      const x0 = it.ax + ox, y0 = it.ay0 + oy, x1 = x0 + sw, y1 = y0 + it.t.h;
+      if (x0 >= viewer.x + ACTOR_HALF_W || x1 <= viewer.x - ACTOR_HALF_W || y0 >= viewer.y || y1 <= viewer.y - ACTOR_H) continue;
+      out.add(b);
+    }
+    return out;
+  }
+
+  /** Назви будинків, за якими стою (для тестів паритету з GameCore.fadeGroups). */
+  behindGroups(viewer: Viewer, now: number): string[] {
+    return [...this.behindBuildings(viewer, now)].map((b) => b.name);
+  }
+
+  /** Плавно змінює прозорість будинків: ноги в ромбі підлоги будинку на моєму рівні — поверхи вище за цей і дах гаснуть;
+   *  я ЗА будинком — дах і поверхи вище за мій рівень напівпрозорі. */
   private fade(viewer: Viewer, now: number): void {
     const dt = this.lastFadeTime ? Math.min(0.1, (now - this.lastFadeTime) / 1000) : 0;
     this.lastFadeTime = now;
+    this.viewerLevel = viewer.level;
     const step = (cur: number, target: number) => cur + Math.sign(target - cur) * Math.min(Math.abs(target - cur), FADE_PER_SEC * dt);
+    const behind = this.behindBuildings(viewer, now);
+    const stepBehind = (cur: number, target: number) => {
+      const st = (1 - BEHIND_ALPHA) * dt * 1000 / BEHIND_MS; // fadeStep редактора
+      return cur < target ? Math.min(target, cur + st) : Math.max(target, cur - st);
+    };
     for (const b of this.buildings) {
-      let inside = -1; // поверх групи під ногами (найвищий, як у редакторі); -1 — я не в цьому будинку
-      for (const [gf, list] of b.floors) {
-        if (gf === ROOF_KEY || gf <= inside) continue;
-        if (list.some(([cx, cy, hw, hh, lv]) => lv === viewer.level &&
-          Math.abs(viewer.x - cx) / (hw + INSIDE_PAD_X) + Math.abs(viewer.y - cy) / (hh + INSIDE_PAD_Y) <= 1)) inside = gf;
-      }
+      const inside = this.insideFloor(b, viewer);
       for (const [key, cur] of b.alpha) b.alpha.set(key, step(cur, inside >= 0 && key > inside ? 0 : 1));
+      b.behind = stepBehind(b.behind, behind.has(b) ? BEHIND_ALPHA : 1);
     }
   }
 
@@ -252,7 +335,7 @@ export class MapRenderer {
     const [sx, sw, ox, oy] = it.t.fr[this.frameOf(it, now)]!;
     const h = it.t.h;
     // Лівий верхній кут — Math.round, як у редакторі (GameCore.drawParams).
-    const bx = Math.round(it.ax + ox), by = Math.round(it.ay + oy);
+    const bx = Math.round(it.ax + ox), by = Math.round(it.ay0 + oy);
     if (alpha < 1) ctx.globalAlpha = alpha;
     if (it.flipX || it.flipY) {
       // Віддзеркалення навколо pivot (pcx = bx + ширина*pivotX), як у редакторі.
