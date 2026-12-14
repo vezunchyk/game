@@ -3,9 +3,7 @@
 // HTTP (віддає клієнта) + WebSocket (гра). Тут тільки "мережа": розібрати
 // повідомлення, перевірити, передати у світ. Правил гри тут немає.
 // ============================================================================
-import fs from "node:fs";
 import http from "node:http";
-import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { PROTOCOL_VERSION, TICK_RATE } from "../../shared/constants.js";
 import type { ClientMsg, ErrorCode, ServerMsg } from "../../shared/protocol.js";
@@ -15,11 +13,8 @@ import { sanitizeInput } from "../game/Movement.js";
 import type { Player } from "../game/Player.js";
 import type { World } from "../game/World.js";
 import { authenticate } from "./Auth.js";
-
-const MIME: Record<string, string> = {
-  ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".json": "application/json",
-  ".png": "image/png", ".css": "text/css", ".ico": "image/x-icon",
-};
+import { newSnapState, snapshotFor, wireEntries, type SnapState } from "./Snapshots.js";
+import { createStaticHandler } from "./Static.js";
 
 /** Стан одного підключення. */
 interface Client {
@@ -28,6 +23,7 @@ interface Client {
   nick: string | null;
   loggingIn: boolean;
   msgCount: number; // повідомлень за поточну секунду
+  snap: SnapState; // що вже відправлено цьому клієнту (ніки, останній знімок)
 }
 
 export class GameServer {
@@ -36,7 +32,7 @@ export class GameServer {
   private clients = new Set<Client>();
 
   constructor(private readonly world: World, private readonly store: PlayerStore) {
-    this.http = http.createServer((req, res) => this.serveStatic(req, res));
+    this.http = http.createServer(createStaticHandler(config.publicDir));
     this.wss = new WebSocketServer({ server: this.http, maxPayload: 1024 });
     this.wss.on("connection", (ws) => this.onConnection(ws));
     // Раз на секунду скидаємо лічильники спаму.
@@ -54,27 +50,9 @@ export class GameServer {
     this.http.close();
   }
 
-  // ---------- Статика (клієнт) ---------------------------------------------
-  private serveStatic(req: http.IncomingMessage, res: http.ServerResponse): void {
-    const urlPath = decodeURIComponent((req.url ?? "/").split("?")[0]!);
-    if (urlPath === "/favicon.ico") { res.writeHead(204).end(); return; }
-    const rel = urlPath === "/" ? "index.html" : urlPath;
-    const file = path.join(config.publicDir, path.normalize(rel));
-    // Захист: не виходимо за межі папки public.
-    if (!file.startsWith(config.publicDir)) { res.writeHead(403).end(); return; }
-    fs.readFile(file, (err, data) => {
-      if (err) { res.writeHead(404).end("Not found"); return; }
-      res.writeHead(200, {
-        "Content-Type": MIME[path.extname(file)] ?? "application/octet-stream",
-        "Cache-Control": "no-cache", // браузер завжди перевіряє, чи файл не змінився (інакше тримає стару карту)
-      });
-      res.end(data);
-    });
-  }
-
   // ---------- Підключення ---------------------------------------------------
   private onConnection(ws: WebSocket): void {
-    const client: Client = { ws, player: null, nick: null, loggingIn: false, msgCount: 0 };
+    const client: Client = { ws, player: null, nick: null, loggingIn: false, msgCount: 0, snap: newSnapState() };
     this.clients.add(client);
 
     // Якщо не залогінився вчасно — відключаємо.
@@ -149,12 +127,15 @@ export class GameServer {
   }
 
   // ---------- Розсилка ------------------------------------------------------
-  /** Викликається після кожного тіка: шле всім залогіненим знімок світу. */
+  /** Викликається після кожного тіка: кожному залогіненому — його знімок (лише гравці поблизу; нічого не змінилось — нічого). */
   broadcastSnapshot(): void {
     if (this.clients.size === 0) return;
-    const payload = JSON.stringify(this.world.snapshot());
+    const entries = wireEntries(this.world.players.values());
+    const now = Date.now();
     for (const c of this.clients) {
-      if (c.player && c.ws.readyState === WebSocket.OPEN) c.ws.send(payload);
+      if (!c.player || c.ws.readyState !== WebSocket.OPEN) continue;
+      const payload = snapshotFor(entries, c.player.id, c.snap, this.world.tick, now);
+      if (payload) c.ws.send(payload);
     }
   }
 

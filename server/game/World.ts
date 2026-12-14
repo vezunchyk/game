@@ -3,7 +3,7 @@
 // Ігровий світ: карта + всі гравці онлайн. Єдине місце, що змінює стан гри.
 // ============================================================================
 import { DOOR_PUSH_MAX, DOOR_REACH, SPAWN_LEVEL } from "../../shared/constants.js";
-import type { MsgDoors, MsgSnapshot, PlayerState } from "../../shared/protocol.js";
+import type { MsgDoors } from "../../shared/protocol.js";
 import { config } from "../config.js";
 import type { Door, GameMap } from "../map/MapLoader.js";
 import { footInPolys, isBlocked } from "./Collision.js";
@@ -122,22 +122,5 @@ export class World {
     for (const p of this.players.values()) {
       stepPlayer(p, this.map, now, config.inputTimeoutMs);
     }
-  }
-
-  /** Знімок стану для розсилки клієнтам. */
-  snapshot(): MsgSnapshot {
-    const players: PlayerState[] = [];
-    for (const p of this.players.values()) {
-      players.push({
-        id: p.id,
-        nick: p.nick,
-        x: Math.round(p.x * 10) / 10,
-        y: Math.round(p.y * 10) / 10,
-        level: p.level,
-        dir: p.dir,
-        mv: p.moving,
-      });
-    }
-    return { t: "snap", tick: this.tick, players };
   }
 }

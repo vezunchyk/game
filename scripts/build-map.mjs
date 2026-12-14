@@ -10,6 +10,7 @@
 // НЕ ця збірка, а дослівні копії файлів редактора: shared/sort.js і shared/game-core.js. Свої правила тут не писати.
 // Порядок: рівень шару -> клас (тег) -> y якоря -> позиція шару -> номер (див. shared/sort.js).
 // ============================================================================
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -388,7 +389,8 @@ fs.mkdirSync(OUT_TILES, { recursive: true });
 for (const [id, buf] of pngOut) fs.writeFileSync(path.join(OUT_TILES, `${id}.png`), buf);
 fs.writeFileSync("data/server-map.json", JSON.stringify({ name: raw.name, bounds, collisions, transitions, spawns, doors }));
 fs.writeFileSync("public/assets/map.json", JSON.stringify({
-  format: 10, name: raw.name, bounds, tiles,
+  // v — хеш карти: адреси тайлів /assets/tiles/<id>.png?v=<хеш> кешуються назавжди
+  format: 10, v: crypto.createHash("sha1").update(fs.readFileSync(src)).digest("hex").slice(0, 10), name: raw.name, bounds, tiles,
   buildings: [...buildingByName.values()],
   doors: doors.map((d) => ({ id: d.id, level: d.level, cx: d.cx, cy: d.cy })),
   placements,

@@ -19,7 +19,7 @@ await build({
 });
 await build({
   entryPoints: ["client/main.ts"], outfile: "public/game.js",
-  bundle: true, platform: "browser", format: "iife", target: "es2020", minify: false,
+  bundle: true, platform: "browser", format: "iife", target: "es2020", minify: true, // менший game.js (швидший вхід); тести йдуть із вихідних файлів
   logOverride: { "commonjs-variable-in-esm": "silent" },
   define: { __BUILD_ID__: JSON.stringify("render-v11 " + new Date().toISOString().slice(0, 16).replace("T", " ")) },
 });

@@ -53,6 +53,8 @@ export interface DoorInfo { id: string; level: number; cx: number; cy: number; }
 
 export interface MapFile {
   format?: number;
+  /** Хеш карти: тайли вантажаться з ?v=<хеш> і кешуються назавжди; нова карта = новий хеш. */
+  v?: string;
   bounds: { minX: number; minY: number; maxX: number; maxY: number };
   tiles: Record<string, TileInfo>;
   buildings?: BuildingInfo[];
@@ -136,8 +138,9 @@ export class MapRenderer {
         (id) => new Promise<void>((resolve) => {
           const img = new Image();
           img.onload = () => resolve();
-          img.onerror = () => resolve();
-          img.src = `/assets/tiles/${id}.png`;
+          img.onerror = () => { console.warn("тайл не завантажився:", id); resolve(); };
+          // ?v=<хеш карти>: сервер віддає такі адреси з вічним кешем; нова карта = новий v = нові адреси
+          img.src = `/assets/tiles/${id}.png${map.v ? "?v=" + map.v : ""}`;
           imgs.set(id, img);
         }),
       ),
@@ -331,6 +334,8 @@ export class MapRenderer {
   private drawItem(ctx: CanvasRenderingContext2D, it: Item, v: View, now: number): void {
     const alpha = this.alphaOf(it);
     if (alpha <= 0.01) return;
+    // Побите/ще не завантажене зображення: drawImage кинув би помилку й зупинив би весь кадр — просто пропускаємо тайл.
+    if (it.img.naturalWidth === 0) return;
     if (it.x0 >= v.right || it.x1 <= v.left || it.y0 >= v.bottom || it.y1 <= v.top) return;
     const [sx, sw, ox, oy] = it.t.fr[this.frameOf(it, now)]!;
     const h = it.t.h;

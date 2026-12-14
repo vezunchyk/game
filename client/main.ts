@@ -3,15 +3,17 @@
 // Точка входу клієнта: екран входу -> підключення -> ігровий цикл малювання.
 // Клієнт НІЧОГО не вирішує: шле наміри, малює те, що прислав сервер.
 // ============================================================================
-import { DOOR_REACH, SPAWN_LEVEL } from "../shared/constants.js";
+import { DOOR_REACH } from "../shared/constants.js";
 import type { ErrorCode, ServerMsg } from "../shared/protocol.js";
 import { InputController } from "./input/InputController.js";
 import { Joystick } from "./input/Joystick.js";
 import { Keyboard } from "./input/Keyboard.js";
 import { Connection } from "./net/Connection.js";
 import { CharacterRenderer } from "./render/CharacterRenderer.js";
+import { evenScale, computeLayout, type Layout } from "./render/Camera.js";
+import { renderFrame } from "./render/Frame.js";
 import { Interpolation } from "./render/Interpolation.js";
-import { MapRenderer, type View } from "./render/MapRenderer.js";
+import { MapRenderer } from "./render/MapRenderer.js";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -26,7 +28,10 @@ const ERROR_TEXT: Record<ErrorCode, string> = {
 };
 
 const canvas = $<HTMLCanvasElement>("game");
-const ctx = canvas.getContext("2d")!;
+const ctx = canvas.getContext("2d", { alpha: false })!; // без прозорості: браузеру не треба змішувати сторінку з канвасом
+// Мала картинка: світ малюється в неї (k внутрішніх px на світовий px), потім одним drawImage — на екран. Див. render/Camera.ts.
+const low = document.createElement("canvas");
+const lowCtx = low.getContext("2d", { alpha: false })!;
 const debug = new URLSearchParams(location.search).has("debug");
 
 declare const __BUILD_ID__: string;
@@ -90,7 +95,8 @@ conn.onMessage = (msg: ServerMsg) => {
     localStorage.setItem(`token:${nickForToken.toLowerCase()}`, msg.token);
     $("login").style.display = "none";
     $("joy-zone").style.display = "block";
-    requestAnimationFrame(frame);
+    interp.clear(); // старі знімки попередньої сесії не потрібні
+    startLoop();
   } else if (msg.t === "error") {
     $("login-status").textContent = ERROR_TEXT[msg.code] ?? msg.code;
   } else if (msg.t === "snap") {
@@ -100,6 +106,8 @@ conn.onMessage = (msg: ServerMsg) => {
   }
 };
 conn.onClose = () => {
+  stopLoop(); // інакше після повторного входу малювання запускалось би ще раз, і ще, і ще
+  interp.clear();
   setDoorButton(null);
   $("login").style.display = "flex";
   $("joy-zone").style.display = "none";
@@ -111,6 +119,11 @@ conn.onClose = () => {
 const ZOOM_MIN = 2;
 const ZOOM_MAX = 4;
 const WORLD_PX_ACROSS = 200; // скільки світових пікселів має вміщатись по ширині екрана
+/**
+ * Скільки внутрішніх пікселів мала картинка має на один світовий піксель (макс.; реально — найбільший дільник масштабу, див. pickK).
+ * Більше — плавніший рух (крок 1/k світового пікселя), менше — менше пікселів для заповнення. 3 — золота середина; 1 = як раніше (по цілих пікселях).
+ */
+const SMOOTH_K = 3;
 function pickZoom(cssW: number): number {
   return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(cssW / WORLD_PX_ACROSS)));
 }
@@ -123,57 +136,87 @@ function resize(): void {
 window.addEventListener("resize", resize);
 resize();
 
-function frame(): void {
-  input.update();
-  const now = performance.now();
-  // Позиції — у цілі світові пікселі (КОПІЇ, щоб не псувати буфер інтерполяції): і камера, і гравець
-  // спираються на одну цілу точку, тож персонаж не \"дрижить\" відносно центру екрана.
-  const players = interp.sample().map((p) => ({ ...p, x: Math.round(p.x), y: Math.round(p.y) }));
-  const me = players.find((p) => p.id === myId);
-
+let layout: Layout | null = null;
+/** Розкладка кадру для поточного екрана; мала картинка перестворюється лише коли змінився розмір чи масштаб. */
+function currentLayout(): Layout {
   const dpr = window.devicePixelRatio || 1;
-  // Цілий масштаб (у фізичних пікселях): при дробовому (напр. 2.75 * 3) піксельна сітка \"пливе\".
-  const scale = Math.max(1, Math.round(pickZoom(window.innerWidth) * dpr));
-  const viewW = canvas.width / scale;
-  const viewH = canvas.height / scale;
-  const camX = (me?.x ?? 0) - Math.floor(viewW / 2);
-  const camY = (me?.y ?? 0) - 32 - Math.floor(viewH / 2);
+  // Цілий масштаб у фізичних пікселях (при дробовому піксельна сітка "пливе"), підігнаний під дільник 2 або 3 для плавної камери.
+  const L = computeLayout(canvas.width, canvas.height, evenScale(pickZoom(window.innerWidth) * dpr), SMOOTH_K);
+  if (!layout || layout.scale !== L.scale || layout.k !== L.k || layout.lowW !== L.lowW || layout.lowH !== L.lowH) {
+    layout = L;
+    low.width = L.lowW;
+    low.height = L.lowH;
+  }
+  return layout;
+}
 
+// Один цикл малювання: стартує на welcome, зупиняється при розриві (інакше після повторного входу їх було б два, три...).
+let running = false;
+let rafId = 0;
+function startLoop(): void {
+  if (running) return;
+  running = true;
+  statLast = 0;
+  rafId = requestAnimationFrame(frame);
+}
+function stopLoop(): void {
+  running = false;
+  cancelAnimationFrame(rafId);
+}
+
+// ?debug: згладжені FPS і час JS на кадр (щоб міряти на телефоні до/після змін)
+let statLast = 0, statFps = 60, statMs = 0;
+let lastErrorAt = 0;
+
+function frame(): void {
+  if (!running) return;
+  // Наступний кадр замовляємо ДО малювання: збій у цьому кадрі (напр. побите зображення) не зупинить гру назавжди.
+  rafId = requestAnimationFrame(frame);
+  const t0 = performance.now();
+  try {
+    input.update();
+    const players = interp.sample(t0);
+    const me = renderFrame(
+      { ctx, low, lowCtx, map, drawActor: (c, p, now, isMe, k) => chars.draw(c, p, now, isMe, k), background: "#0b0d0a" },
+      currentLayout(), players, myId, t0,
+      debug ? (c, v, m) => { map.drawDebug(c, v); drawDebug(c, m); } : undefined,
+    );
+    // Двері поряд (лише на рівні гравця) -> кнопка в куті.
+    setDoorButton(me ? map.nearestDoor(me.x, me.y, me.level, DOOR_REACH) : null);
+    if (debug) drawStats(t0);
+  } catch (e) {
+    if (t0 - lastErrorAt > 1000) { lastErrorAt = t0; console.error("[frame]", e); }
+  }
+}
+
+function drawStats(t0: number): void {
+  if (statLast) statFps += (1000 / Math.max(1, t0 - statLast) - statFps) * 0.05;
+  statLast = t0;
+  statMs += (performance.now() - t0 - statMs) * 0.05;
+  const L = layout!;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = "#0b0d0a";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.setTransform(scale, 0, 0, scale, -camX * scale, -camY * scale);
-  ctx.imageSmoothingEnabled = false;
-
-  const view: View = { left: camX - 8, top: camY - 8, right: camX + viewW + 8, bottom: camY + viewH + 8 };
-
-  // Карта і персонажі: рівень шару -> тег -> y (shared/sort.js, як у редакторі). Персонаж — стоячий елемент свого рівня за y ніг.
-  const myLevel = me?.level ?? SPAWN_LEVEL;
-  // Двері поряд (лише на рівні гравця) -> кнопка в куті.
-  setDoorButton(me ? map.nearestDoor(me.x, me.y, myLevel, DOOR_REACH) : null);
-  map.draw(ctx, view, now, { x: me?.x ?? 0, y: me?.y ?? 0, level: myLevel }, players.map((p) => ({
-    x: p.x, y: p.y, level: p.level,
-    draw: () => chars.draw(ctx, p, now, p.id === myId),
-  })));
-
-  if (debug) { map.drawDebug(ctx, view); drawDebug(view, me ?? null); }
-  requestAnimationFrame(frame);
+  ctx.fillStyle = "rgba(0,0,0,0.55)";
+  ctx.fillRect(0, 0, 330, 50);
+  ctx.fillStyle = "#fff";
+  ctx.font = "14px monospace";
+  ctx.fillText(`${statFps.toFixed(0)} fps · кадр ${statMs.toFixed(2)} мс`, 8, 20);
+  ctx.fillText(`scale ${L.scale} · k ${L.k} · мала ${L.lowW}×${L.lowH}`, 8, 40);
 }
 
 /** ?debug у адресі: червоні контури колізій поверх карти (перевірити, що все збігається). */
-function drawDebug(_v: View, me: { x: number; y: number; level: number } | null): void {
-  ctx.font = "5px monospace";
+function drawDebug(c: CanvasRenderingContext2D, me: { x: number; y: number; level: number } | null): void {
+  c.font = "5px monospace";
   if (me) {
     // Позиція ніг і поверх. Жовті крапки на карті — точки опори тайлів (за ними сортується).
-    ctx.fillStyle = "#0f0";
-    ctx.fillText(`me ${Math.round(me.x)},${Math.round(me.y)} L${me.level}`, me.x - 40, me.y + 14);
+    c.fillStyle = "#0f0";
+    c.fillText(`me ${Math.round(me.x)},${Math.round(me.y)} L${me.level}`, me.x - 40, me.y + 14);
   }
-  ctx.strokeStyle = "rgba(255,0,0,0.9)";
-  ctx.lineWidth = 1;
+  c.strokeStyle = "rgba(255,0,0,0.9)";
+  c.lineWidth = 1;
   for (const poly of debugCollisions) {
-    ctx.beginPath();
-    poly.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x!, y!) : ctx.lineTo(x!, y!)));
-    ctx.closePath();
-    ctx.stroke();
+    c.beginPath();
+    poly.forEach(([x, y], i) => (i === 0 ? c.moveTo(x!, y!) : c.lineTo(x!, y!)));
+    c.closePath();
+    c.stroke();
   }
 }

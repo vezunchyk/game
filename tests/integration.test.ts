@@ -1,6 +1,7 @@
 // Інтеграційний тест: справжній сервер + справжні WebSocket-клієнти.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import http from "node:http";
 import WebSocket from "ws";
 import { PLAYER_SPEED, PROTOCOL_VERSION } from "../shared/constants.js";
 
@@ -14,12 +15,23 @@ function client(nick: string, token?: string) {
   ws.on("open", () => ws.send(JSON.stringify({ t: "login", v: PROTOCOL_VERSION, nick, token })));
   return c;
 }
-const mePos = (c: ReturnType<typeof client>) => c.last()?.players.find((p: any) => p.id === c.me);
+// Знімок v4: p = [[id, x, y, level, dir, mv], ...]
+const mePos = (c: ReturnType<typeof client>) => {
+  const w = c.last()?.p.find((p: number[]) => p[0] === c.me);
+  return w && { x: w[1] as number, y: w[2] as number, level: w[3] as number, dir: w[4] as number, mv: w[5] === 1 };
+};
+const httpStatus = (path: string) => new Promise<number>((resolve, reject) => {
+  http.get({ port: PORT, path }, (res) => { res.resume(); resolve(res.statusCode!); }).on("error", reject);
+});
 
 export async function run(): Promise<void> {
   const srv = spawn("node", ["dist/server.js"], { env: { ...process.env, PORT: String(PORT) }, stdio: "pipe" });
   try {
     await sleep(800);
+
+    // 0. Кривий URL не валить сервер (раніше decodeURIComponent кидав помилку і процес падав)
+    assert.equal(await httpStatus("/%E0%A4%A"), 400);
+    assert.equal(await httpStatus("/"), 200);
 
     // 1. Логін і отримання токена
     const a = client("Alpha");
@@ -76,10 +88,16 @@ export async function run(): Promise<void> {
     assert.equal(s1.x, s2.x);
     assert.equal(s2.mv, false);
 
-    // 7. Другий гравець бачить першого
+    // 6б. Стоїмо — сервер мовчить (раз на секунду keepalive): трафік не йде дарма
+    const before6 = a.msgs.filter((m) => m.t === "snap").length;
+    await sleep(700);
+    assert.ok(a.msgs.filter((m) => m.t === "snap").length - before6 <= 1, "у спокої знімки не шлються щотіка");
+
+    // 7. Другий гравець бачить першого, і нік Alpha приходить йому один раз
     const b = client("Bravo");
     await sleep(500);
-    assert.equal(b.last().players.length, 2);
+    assert.equal(b.last().p.length, 2);
+    assert.deepEqual(b.msgs.filter((m) => m.t === "snap").flatMap((m) => m.n ?? []).filter(([, nick]: [number, string]) => nick === "Alpha").length, 1);
     console.log("integration: OK");
   } finally {
     srv.kill();

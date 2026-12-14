@@ -53,7 +53,10 @@ export interface MsgError {
   code: ErrorCode;
 }
 
-/** Стан одного гравця в знімку світу. */
+/** Один гравець у знімку: [id, x, y, level, dir, mv(0|1)]. Ніка тут нема — він приходить окремо раз (MsgSnapshot.n). */
+export type WirePlayer = [number, number, number, number, number, number];
+
+/** Стан одного гравця для малювання (клієнт збирає його з WirePlayer + ніка). */
 export interface PlayerState {
   id: number;
   nick: string;
@@ -64,11 +67,15 @@ export interface PlayerState {
   mv: boolean; // true — іде (грає анімація ходьби)
 }
 
-/** Знімок світу, який сервер розсилає кожен тік. */
+/**
+ * Знімок світу для ОДНОГО клієнта: лише гравці поблизу (INTEREST_*) і я сам. Сервер не шле його, поки нічого не змінилось
+ * (але не рідше ніж раз на SNAP_KEEPALIVE_MS). Нік кожного гравця приходить один раз у `n`, коли він уперше з'являється для цього клієнта.
+ */
 export interface MsgSnapshot {
   t: "snap";
   tick: number;
-  players: PlayerState[];
+  p: WirePlayer[];
+  n?: [number, string][];
 }
 
 /** Список ВІДЧИНЕНИХ дверей (id). Приходить після входу і при кожній зміні; усі інші двері зачинені. */
