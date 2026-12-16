@@ -110,3 +110,39 @@ export function bottomHalfAxes(png, frameW) {
   };
   return [half(0, c), half(c, fw)];
 }
+
+/** Кодує RGBA 8 біт (Buffer довжиною w*h*4) у PNG. Без залежностей (лише zlib). */
+export function encodePng(w, h, rgba) {
+  const crcTable = encodePng.t || (encodePng.t = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; }));
+  const crc = (buf) => { let c = 0xffffffff; for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+    const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+    const c = Buffer.alloc(4); c.writeUInt32BE(crc(body));
+    return Buffer.concat([len, body, c]);
+  };
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 6; // 8 біт, RGBA
+  const raw = Buffer.alloc(h * (w * 4 + 1));
+  for (let y = 0; y < h; y++) { raw[y * (w * 4 + 1)] = 0; rgba.copy(raw, y * (w * 4 + 1) + 1, y * w * 4, (y + 1) * w * 4); }
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw, { level: 9 })), chunk("IEND", Buffer.alloc(0))]);
+}
+
+/**
+ * Розріз картинки на 2 частини (як SortRules.partImage у редакторі): кожен піксель потрапляє рівно в одну частину, з тими ж RGBA,
+ * в іншій на його місці повністю прозорий піксель. `partOf(x, y)` -> 0|1 (x — у межах кадру смуги). Повертає [Buffer|null, Buffer|null]:
+ * null, якщо в частині нема жодного видимого пікселя.
+ */
+export function splitPng(png, partOf) {
+  const { w, h, bpp, px } = png;
+  const outs = [Buffer.alloc(w * h * 4), Buffer.alloc(w * h * 4)], seen = [false, false];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const si = (y * w + x) * bpp, di = (y * w + x) * 4, k = partOf(x, y);
+      const o = outs[k];
+      if (bpp === 4) { o[di] = px[si]; o[di + 1] = px[si + 1]; o[di + 2] = px[si + 2]; o[di + 3] = px[si + 3]; }
+      else { o[di] = o[di + 1] = o[di + 2] = px[si]; o[di + 3] = px[si + 1]; } // сіре з альфою -> RGBA
+      if (o[di + 3] !== 0) seen[k] = true;
+    }
+  }
+  return outs.map((o, k) => (seen[k] ? encodePng(w, h, o) : null));
+}

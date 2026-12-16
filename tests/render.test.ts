@@ -25,7 +25,7 @@ function make(placements: Placement[], buildings: BuildingInfo[] = [], doors: Ma
   const tiles: MapFile["tiles"] = {};
   for (const p of placements) tiles[p[0]] = p[8] ? door : tile;
   const r = new MapRenderer();
-  r.build({ format: 10, bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0 }, tiles, buildings, doors, placements },
+  r.build({ format: 12, bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0 }, tiles, buildings, doors, placements },
     new Map(Object.keys(tiles).map((id) => [id, { id } as unknown as HTMLImageElement])));
   return r;
 }

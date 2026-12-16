@@ -157,7 +157,21 @@
   function sortY(W, p, clock){
     var t = W.tiles[p.tileId];
     var ga = t ? anchor(W, t, hasVariableFrames(t) ? frameAt(t, frameIndex(t, p, clock)) : undefined) : { x:0, y:0 };
-    return p.y + ga.y;
+    // Тайл з розрізом на 2 частини (2 точки сортування): для «цілого» розміщення — середина відрізка A-B (кожна частина окремо див. drawOrder)
+    var lw = lineWorld(W, p);
+    return lw ? S.lineMidY(lw) : p.y + ga.y;
+  }
+  // Відрізок A-B лінії сортування розміщення у світових координатах; null — лінії немає (вимкнена або тайл із кадрами різної ширини)
+  function lineWorld(W, p){
+    var t = W.tiles[p.tileId];
+    if(!t || !S.lineActive(t) || hasVariableFrames(t)) return null;
+    var d = drawParams(W, p, 0);
+    return S.lineWorld(t.sortLine, { pcx:d.pcx, pcy:d.pcy, bw:d.bw, bh:d.bh, pvx:d.pvx, pvy:d.pvy, rot:d.rot, flipX:d.flipX, flipY:d.flipY, skewX:d.skewX });
+  }
+  // Картинка для малювання розміщення: для частини розрізу (p.sortPart 0/1) — маска цієї частини (null — не малювати), інакше сама img
+  function partImage(W, p, img){
+    var t = W.tiles[p.tileId];
+    return (p.sortPart === undefined || !t) ? img : S.partImage(t, img, p.sortPart);
   }
   function item(W, p, n, clock){
     var inf = layerInfo(W, p);
@@ -183,7 +197,12 @@
     var inside = actor ? insideGroups(W, actor) : {}, items = [], n = 0;
     list.forEach(function(p){
       if(actor && p.group && inside[p.group] != null && (p.isRoof || floorOf(p) > inside[p.group])) return; // верхні поверхи й дах сховано
-      items.push(item(W, p, n++, clock));
+      var it = item(W, p, n++, clock), lw = lineWorld(W, p);
+      if(!lw){ items.push(it); return; }
+      // Розріз на 2 частини: дві частини одного розміщення, кожна зі своїм фіксованим y (від персонажів не залежить).
+      // Це «обгортки» (читають усі поля p); клієнт малює пікселі частини через GameCore.partImage(W, p, img).
+      var ys = S.linePartYs(W.tiles[p.tileId].sortLine, lw);
+      for(var k = 0; k < 2; k++) items.push({ p:S.partWrap(p, k), cls:it.cls, level:it.level, li:it.li, y:ys[k], n:it.n });
     });
     if(actor) items.push({ p:ACTOR, cls:S.CLS.STAND, level:actor.level, li:1e9, y:actor.y, n:n });
     S.sortItems(items);
@@ -194,7 +213,7 @@
   // Персонаж «за групою»: серед тайлів ПІСЛЯ нього в порядку малювання є тайл цієї групи, що перекриває його рамку
   // (підлоги його рівня й нижче не рахуються). Групи, у яких він стоїть УСЕРЕДИНІ, сюди не потрапляють — там діє «сховати верх».
   // Тоді обʼєкти цієї групи ВИЩОГО за персонажа рівня й дах стають прозорими (FADE_ALPHA); решта лишається як є.
-  var FADE_ALPHA = 0.6, FADE_MS = 180, ACTOR_HALF_W = 24, ACTOR_H = 64; // рамка персонажа: ±24 по X, 64 вгору від ніг (як у «Перегляді»); actor.hw / actor.h — свої
+  var FADE_ALPHA = 0.8, FADE_MS = 180, ACTOR_HALF_W = 24, ACTOR_H = 64; // рамка персонажа: ±24 по X, 64 вгору від ніг (як у «Перегляді»); actor.hw / actor.h — свої
   // order — результат drawOrder(W, list, actor). Повертає { назваГрупи: true } для груп, ЗА якими стоїть персонаж.
   function fadeGroups(W, order, actor, clock){
     var out = {}, inside = insideGroups(W, actor), seen = false;
@@ -327,7 +346,7 @@
     diamondVertices: diamondVertices, pointOnDiamond: pointOnDiamond, tilePivot: tilePivot, anchor: anchor,
     box: box, officialBox: officialBox, drawParams: drawParams,
     tileClass: tileClass, placementClass: placementClass, isGround: isGround,
-    sortY: sortY, insideGroups: insideGroups, drawOrder: drawOrder,
+    sortY: sortY, lineWorld: lineWorld, partImage: partImage, insideGroups: insideGroups, drawOrder: drawOrder,
     fadeGroups: fadeGroups, fadeAlpha: fadeAlpha, fadeStep: fadeStep, FADE_ALPHA: FADE_ALPHA, FADE_MS: FADE_MS,
     pointInPoly: pointInPoly, shapeHas: shapeHas, frameCollWorld: frameCollWorld, colliders: colliders, blockedAt: blockedAt,
     moveTo: moveTo, updateLevelByZones: updateLevelByZones, step: step, actorScreenY: actorScreenY

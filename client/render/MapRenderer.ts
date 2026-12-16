@@ -20,7 +20,7 @@ const INSIDE_PAD_Y = 4;
 /** Поверх групи для даху (вищий за будь-який поверх), як GameCore.floorOf. */
 const ROOF_KEY = 1000;
 /** Персонаж ЗА будинком: верхні поверхи й дах стають напівпрозорими — як GameCore.fadeGroups / fadeAlpha / fadeStep. */
-const BEHIND_ALPHA = 0.6;
+const BEHIND_ALPHA = 0.8; // як GameCore.FADE_ALPHA у редакторі
 const BEHIND_MS = 180;
 /** Рамка персонажа для цієї перевірки: ±24 по X, 64 вгору від ніг (GameCore.ACTOR_HALF_W / ACTOR_H). */
 const ACTOR_HALF_W = 24;
@@ -40,7 +40,7 @@ interface TileInfo {
 
 /** [tileId, ax, ay, flags(1=flipX, 2=flipY, 4=дах), level, cls, gf(поверх групи, дах=1000), building(0 = немає), door(0 = немає), af(фіксований кадр, -1 = немає),
  *  tb(позиція шару*1e6 + номер — рівність ключів), ays(лише двері: лінія сортування кожного кадру)] */
-export type Placement = [string, number, number, number, number, number, number, number, number, number, number?, (number[] | 0)?];
+export type Placement = [string, number, number, number, number, number, number, number, number, number, number?, (number[] | 0)?, (number | null)?];
 
 export interface BuildingInfo {
   name: string;
@@ -63,6 +63,8 @@ export interface MapFile {
 }
 
 export interface View { left: number; top: number; right: number; bottom: number; }
+
+const isActor = (e: Item | Actor): e is Actor => (e as Actor).draw !== undefined;
 
 /** Один готовий до малювання тайл. */
 interface Item {
@@ -119,11 +121,14 @@ export class MapRenderer {
   private doors: DoorInfo[] = [];
   private doorOpen: boolean[] = [];
   private lastFadeTime = 0;
+  private order: (Item | Actor)[] = [];
+  /** Місце глядача в порядку малювання (індекс першого запису ПІСЛЯ нього). */
+  private viewerSlot = 0;
   private viewerLevel = -999;
 
   async load(): Promise<void> {
     const map = (await (await fetch("/assets/map.json", { cache: "no-store" })).json()) as MapFile;
-    if (map.format !== 10) {
+    if (map.format !== 12) {
       // Клієнт і карта з різних версій — малювати нічого, інакше вийде «каша».
       const msg = "Версії не збігаються: map.json старий (format " + map.format + "), а клієнт новий. Онови всю гру з одного архіву.";
       const d = document.createElement("div");
@@ -169,8 +174,10 @@ export class MapRenderer {
         x0 = Math.min(x0, p[1] + f[2]); y0 = Math.min(y0, p[2] + f[3]);
         x1 = Math.max(x1, p[1] + f[2] + f[1]); y1 = Math.max(y1, p[2] + f[3] + t.h);
       }
+      // Частина розрізу (sortLine) має свій ключ сортування (p[12]); ay0 лишається якорем малювання.
+      const sortY = typeof p[12] === "number" ? p[12] : p[2];
       return {
-        img: imgs.get(p[0])!, t, ax: p[1], ay: p[2], ay0: p[2], tb: p[10] ?? idx, ays: Array.isArray(p[11]) ? p[11] : null,
+        img: imgs.get(p[0])!, t, ax: p[1], ay: sortY, ay0: p[2], tb: p[10] ?? idx, ays: Array.isArray(p[11]) ? p[11] : null,
         flipX: (p[3] & 1) !== 0, flipY: (p[3] & 2) !== 0, roof: (p[3] & 4) !== 0,
         level: p[4], cls: p[5], gf: p[6], building, door: p[8], af: p[9],
         x0: x0 - 1, y0: y0 - 1, x1: x1 + 1, y1: y1 + 1,
@@ -222,31 +229,41 @@ export class MapRenderer {
   }
 
   /**
-   * Місце персонажа в готовому списку: після останнього тайла з ключем (рівень, клас, y) <= (рівень персонажа, «без тега», y ніг).
-   * Те саме, що SortRules.compare з персонажем як останнім елементом (li/n більші за будь-який тайл).
+   * Повний порядок малювання кадру: готовий статичний список (відсортований за SortRules.compare; довгі текстури вже розрізані на
+   * частини зі своїми ключами) + персонажі, злиті з ним за тим самим ключем (рівень, клас, y, позиція шару/номер):
+   * персонаж = (його рівень, «без тега», y ніг) і йде ПІСЛЯ всіх тайлів із рівним ключем (як ACTOR у редакторі).
+   * Заодно запамʼятовує місце глядача (`viewerSlot`) для «я за будинком». Один прохід по кількох тисячах записів — десятки мікросекунд.
    */
-  slotOf(level: number, y: number): number {
-    let lo = 0, hi = this.items.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1, it = this.items[mid]!;
-      const c = (it.level - level) || (it.cls - STAND) || (it.ay - y);
-      if (c <= 0) lo = mid + 1; else hi = mid;
-    }
-    return lo;
+  private buildOrder(viewer: Viewer | null, actors: Actor[]): (Item | Actor)[] {
+    interface Extra { level: number; y: number; e: Actor | null }
+    const ex: Extra[] = actors.map((a) => ({ level: a.level, y: a.y, e: a }));
+    if (viewer) ex.push({ level: viewer.level, y: viewer.y, e: null }); // місце глядача
+    ex.sort((a, b) => (a.level - b.level) || (a.y - b.y));
+    const out = this.order;
+    out.length = 0;
+    let j = 0;
+    const flush = (s: Item | null) => {
+      while (j < ex.length) {
+        const e = ex[j]!;
+        // Персонаж іде ДО тайла лише за строго меншим ключем (рівні ключі — після тайла)
+        if (s && ((e.level - s.level) || (STAND - s.cls) || (e.y - s.ay)) >= 0) break;
+        if (e.e) out.push(e.e); else this.viewerSlot = out.length;
+        j++;
+      }
+    };
+    for (const s of this.items) { flush(s); out.push(s); }
+    flush(null);
+    return out;
   }
 
   /** Кадр: тайли в готовому порядку, персонажі вставлені на свої місця. Прозорість — за будинком. */
-  draw(ctx: CanvasRenderingContext2D, v: View, now: number, viewer: Viewer, actors: Actor[]): void {
-    this.fade(viewer, now);
-    // Кілька персонажів на одному місці — за (рівень, y), як у редакторі після всіх тайлів.
-    const slots = actors.map((a) => ({ a, at: this.slotOf(a.level, a.y) }))
-      .sort((p, q) => p.at - q.at || p.a.level - q.a.level || p.a.y - q.a.y);
-    let j = 0;
-    for (let i = 0; i < this.items.length; i++) {
-      while (j < slots.length && slots[j]!.at <= i) slots[j++]!.a.draw();
-      this.drawItem(ctx, this.items[i]!, v, now);
+  draw(ctx: CanvasRenderingContext2D, v: View, now: number, viewer: Viewer | null, actors: Actor[]): void {
+    const order = this.buildOrder(viewer, actors);
+    if (viewer) this.fade(viewer, now, order);
+    for (let i = 0; i < order.length; i++) {
+      const e = order[i]!;
+      if (isActor(e)) e.draw(); else this.drawItem(ctx, e, v, now);
     }
-    while (j < slots.length) slots[j++]!.a.draw();
   }
 
   /** ?debug: якорі (лінія сортування) і рівень кожного тайла в кадрі. */
@@ -282,11 +299,13 @@ export class MapRenderer {
   }
 
   /** Будинки, ЗА якими стоїть глядач — як GameCore.fadeGroups: після нього в порядку малювання є тайл групи, що перекриває його рамку. */
-  private behindBuildings(viewer: Viewer, now: number): Set<Building> {
+  private behindBuildings(viewer: Viewer, now: number, order: (Item | Actor)[]): Set<Building> {
     const out = new Set<Building>();
     const inside = new Set(this.buildings.filter((b) => this.insideFloor(b, viewer) >= 0));
-    for (let i = this.slotOf(viewer.level, viewer.y); i < this.items.length; i++) {
-      const it = this.items[i]!, b = it.building;
+    for (let i = this.viewerSlot; i < order.length; i++) {
+      const e = order[i]!;
+      if (isActor(e)) continue;
+      const it = e, b = it.building;
       if (!b || out.has(b) || inside.has(b)) continue;
       if (it.cls === SortRules.CLS.FLOOR && it.level <= viewer.level) continue; // підлоги його рівня й нижче не рахуються
       const [, sw, ox, oy] = it.t.fr[this.frameOf(it, now)]!;
@@ -299,17 +318,17 @@ export class MapRenderer {
 
   /** Назви будинків, за якими стою (для тестів паритету з GameCore.fadeGroups). */
   behindGroups(viewer: Viewer, now: number): string[] {
-    return [...this.behindBuildings(viewer, now)].map((b) => b.name);
+    return [...this.behindBuildings(viewer, now, this.buildOrder(viewer, []))].map((b) => b.name);
   }
 
   /** Плавно змінює прозорість будинків: ноги в ромбі підлоги будинку на моєму рівні — поверхи вище за цей і дах гаснуть;
    *  я ЗА будинком — дах і поверхи вище за мій рівень напівпрозорі. */
-  private fade(viewer: Viewer, now: number): void {
+  private fade(viewer: Viewer, now: number, order: (Item | Actor)[]): void {
     const dt = this.lastFadeTime ? Math.min(0.1, (now - this.lastFadeTime) / 1000) : 0;
     this.lastFadeTime = now;
     this.viewerLevel = viewer.level;
     const step = (cur: number, target: number) => cur + Math.sign(target - cur) * Math.min(Math.abs(target - cur), FADE_PER_SEC * dt);
-    const behind = this.behindBuildings(viewer, now);
+    const behind = this.behindBuildings(viewer, now, order);
     const stepBehind = (cur: number, target: number) => {
       const st = (1 - BEHIND_ALPHA) * dt * 1000 / BEHIND_MS; // fadeStep редактора
       return cur < target ? Math.min(target, cur + st) : Math.max(target, cur - st);

@@ -2,7 +2,7 @@
 // scripts/build-map.mjs
 // Перетворює експорт TileWeaver (v6+, «рівні шарів») на файли гри:
 //   data/server-map.json        — для СЕРВЕРА: межі, колізії, переходи, маска підлоги, спавни, двері (усе з РІВНЯМИ)
-//   public/assets/map.json      — для КЛІЄНТА (format 10): тайли й розміщення, УЖЕ відсортовані в порядку малювання
+//   public/assets/map.json      — для КЛІЄНТА (format 12): тайли й розміщення, УЖЕ відсортовані в порядку малювання
 //   public/assets/tiles/*.png   — картинки тайлів (замість base64 у json)
 // Запуск:  npm run build-map -- шлях/до/tileweaver_Map.json
 //
@@ -16,7 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import "../shared/sort.js";       // ставить globalThis.SortRules
 import "../shared/game-core.js";  // ставить globalThis.GameCore
-import { decodePng, axisFromPicture, groundPoint, bottomHalfAxes } from "./lib/png.mjs";
+import { decodePng, splitPng, axisFromPicture, groundPoint, bottomHalfAxes } from "./lib/png.mjs";
 import { wallBands, pillarPoly } from "./lib/autocollide.mjs";
 import { classifyTile } from "./lib/folder-kinds.mjs";
 
@@ -175,6 +175,15 @@ for (const id of usedIds) {
   }
   const fw0 = fr[0][1];
   const png = decodePng(buf);
+  // Розріз на 2 частини (sortLine): тайл малюється ДВОМА картинками-частинами однієї текстури, кожна зі своєю лінією сортування.
+  // Частини — готові PNG (кожен піксель рівно в одній, як SortRules.partImage у редакторі), тож у грі нема ні маски на льоту, ні щілин між ними.
+  if (S.lineActive(t) && !(Array.isArray(t.frames) && t.frames.length > 1)) {
+    const fwPart = Math.floor(t.animFrames > 1 ? w / Number(t.animFrames) : w);
+    let parts;
+    if (!png) { parts = [buf, null]; warnings.push(`тайл ${id} «${t.name ?? ""}»: розріз на частини потребує PNG RGBA/GA 8 біт без interlace — малюється ціла картинка за лівою точкою`); }
+    else parts = splitPng(png, (x, y) => S.linePartOf(t.sortLine, fwPart, h, x % fwPart, y));
+    parts.forEach((pb, k) => { if (pb) { tiles[`${id}_p${k}`] = tiles[id]; pngOut.push([`${id}_p${k}`, pb]); } });
+  }
   const gp = groundPoint(png, fw0) || { bx: fw0 / 2, by: h };
   const pic = axisFromPicture(png, fw0);
   const byShade = info.shade ? cfg.axisByShade[info.shade] : 0;
@@ -190,8 +199,8 @@ for (const id of usedIds) {
 }
 
 // --- 2. Розміщення -------------------------------------------------------------
-// Клієнту: [tileId, ax, ay, flags, level, cls, gf, building, door, af, tb, ays] — у ПОРЯДКУ МАЛЮВАННЯ (знизу вгору).
-//   ax, ay   — якір (точка прив'язки тайла на карті; ay — лінія сортування)
+// Клієнту: [tileId, ax, ay, flags, level, cls, gf, building, door, af, tb, ays, sortY] — у ПОРЯДКУ МАЛЮВАННЯ (знизу вгору).
+//   ax, ay   — якір (точка прив'язки тайла на карті; ay — лінія сортування, окрім частин розрізу — див. sortY)
 //   flags    — 1: flipX, 2: flipY, 4: дах
 //   level    — рівень шару; cls — клас з тега (SortRules.CLS)
 //   gf       — поверх групи (1..15, дах = 1000) — лише для ховання верхніх поверхів, коли гравець у будинку
@@ -200,6 +209,8 @@ for (const id of usedIds) {
 //   af       — фіксований кадр (p.animFrame), -1 = немає
 //   tb       — позиція шару*1e6 + номер: розв'язує рівність (рівень, клас, y) — потрібне, коли двері міняють свою лінію сортування
 //   ays      — лише двері: [лінія сортування закритих, відчинених]; інакше 0
+//   sortY    — лише частини розрізу (sortLine): ключ сортування цієї частини (ay лишається якорем для малювання); інакше null. tileId частини = `<id>_p0` / `<id>_p1`
+const seenBase = new Set(); // оригінальні розміщення, для яких вже пораховано одноразові речі (будинки, двері, автоколізії)
 const missingTiles = new Map();
 const seenPlacement = new Set();
 let dupPlacements = 0, hiddenCount = 0;
@@ -228,6 +239,11 @@ let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
 const cc = cfg.collision || {};
 
 for (const p of ordered) {
+  // Частина розрізу (p.sortPart 0/1) — обгортка над розміщенням (Object.create): всі поля ті самі, але порядок і картинка свої.
+  const part = p.sortPart;
+  const base = part === undefined ? p : Object.getPrototypeOf(p);
+  const firstTime = !seenBase.has(base);
+  seenBase.add(base);
   const t = raw.tiles[p.tileId], b = build[p.tileId];
   if ((p.scaleX ?? 1) !== 1 || (p.scaleY ?? 1) !== 1 || p.rotation || p.skewX) {
     warnings.push(`розміщення ${p.id}: масштаб/поворот/нахил — гра їх не малює`);
@@ -239,7 +255,7 @@ for (const p of ordered) {
   const box = G.box(W, p, 0); // рамка кадру 1 (як «офіційна» рамка редактора)
   const isGround = G.isGround(W, p) && !p.isRoof;
 
-  if (p.group) {
+  if (p.group && firstTime) {
     if (!buildingByName.has(p.group)) buildingByName.set(p.group, { name: p.group, floors: {} });
     const gl = groupLevels.get(p.group) || { roof: [], other: [] };
     (p.isRoof ? gl.roof : gl.other).push(level); groupLevels.set(p.group, gl);
@@ -253,7 +269,7 @@ for (const p of ordered) {
 
   // Двері (тег «двері» з map-src/tags.json): тайл з 2 кадрами (1 — закриті, 2 — відчинені). Колізії кадрів — з редактора.
   let doorIdx = 0;
-  if (isDoorTag(p, t) && !p.isRoof) {
+  if (firstTime && isDoorTag(p, t) && !p.isRoof) {
     const label = `${p.id ?? p.tileId} (тайл ${p.tileId} «${t.name ?? ""}»)`;
     const byFrame = (p.id && frameCollByPlacement.get(p.id)) || [];
     if (tiles[p.tileId].fr.length !== 2) warnings.push(`двері ${label}: потрібен тайл рівно з 2 кадрами (1 — закриті, 2 — відчинені); гра ці двері пропускає`);
@@ -267,7 +283,7 @@ for (const p of ordered) {
   }
 
   // Автоколізія з виду тайла (стіни/огорожа — смуга за лінією основи, кути — з форми низу; стовпи — коло). Рівень = рівень шару.
-  if (!p.isRoof && (b.kind === "wall" || b.kind === "fence" || b.kind === "pillar")) {
+  if (firstTime && !p.isRoof && (b.kind === "wall" || b.kind === "fence" || b.kind === "pillar")) {
     const x0 = Math.round(box.x0), y0 = Math.round(box.y0);
     const pvx = x0 + b.fw0 * box.pv.x;
     let gx = x0 + b.gbx;
@@ -287,9 +303,13 @@ for (const p of ordered) {
   const af = p.animFrame != null && Number.isFinite(Number(p.animFrame)) ? Number(p.animFrame) | 0 : -1;
   // tb — рівність ключів сортування (позиція шару, потім номер): те саме, що li/n у shared/sort.js, в одному числі.
   // ays — лише двері: лінія сортування КОЖНОГО кадру (у кожного кадру своя прив'язка; редактор сортує за показаним кадром).
-  const tb = (W.layers[p.layerId]?.li ?? 0) * 1e6 + listIdx.get(p);
+  const tb = (W.layers[p.layerId]?.li ?? 0) * 1e6 + listIdx.get(base);
   const ays = doorIdx ? [0, 1].map((i) => p.y + G.anchor(W, t, t.frames[i]).y) : 0;
-  placements.push([p.tileId, ax, ay, flags, level, cls, gf, bIdx, doorIdx, af, tb, ays]);
+  // Частина розрізу: своя картинка (`<id>_p<k>`) і свій фіксований ключ сортування (висота лівої/правої точки, як GameCore.drawOrder). Порожню частину не малюємо.
+  const partId = part === undefined ? p.tileId : `${p.tileId}_p${part}`;
+  if (!tiles[partId]) continue;
+  const sortY = part === undefined ? null : Math.round(S.linePartYs(t.sortLine, G.lineWorld(W, base))[part] * 1000) / 1000;
+  placements.push([partId, ax, ay, flags, level, cls, gf, bIdx, doorIdx, af, tb, ays, sortY]);
   minX = Math.min(minX, box.x0); minY = Math.min(minY, box.y0);
   maxX = Math.max(maxX, box.x1); maxY = Math.max(maxY, box.y1);
 }
@@ -390,7 +410,7 @@ for (const [id, buf] of pngOut) fs.writeFileSync(path.join(OUT_TILES, `${id}.png
 fs.writeFileSync("data/server-map.json", JSON.stringify({ name: raw.name, bounds, collisions, transitions, spawns, doors }));
 fs.writeFileSync("public/assets/map.json", JSON.stringify({
   // v — хеш карти: адреси тайлів /assets/tiles/<id>.png?v=<хеш> кешуються назавжди
-  format: 10, v: crypto.createHash("sha1").update(fs.readFileSync(src)).digest("hex").slice(0, 10), name: raw.name, bounds, tiles,
+  format: 12, v: crypto.createHash("sha1").update(fs.readFileSync(src)).digest("hex").slice(0, 10), name: raw.name, bounds, tiles,
   buildings: [...buildingByName.values()],
   doors: doors.map((d) => ({ id: d.id, level: d.level, cx: d.cx, cy: d.cy })),
   placements,

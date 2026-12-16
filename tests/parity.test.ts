@@ -10,9 +10,12 @@ import path from "node:path";
 import "../shared/sort.js";
 import "../shared/game-core.js";
 import { MapRenderer, type MapFile } from "../client/render/MapRenderer.js";
+import { decodePng } from "../scripts/lib/png.mjs";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const G = (globalThis as any).GameCore;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const S = (globalThis as any).SortRules;
 
 /** Підставний canvas: записує кожен drawImage як рядок «тайл|кадр sx,sw|позиція» (для віддзеркалення — pivot і зсув). */
 function fakeCtx(log: string[]) {
@@ -66,6 +69,17 @@ function makeExport() {
     P("dt1", "tree", 180, Math.min(...ays) + 1 - aTree.y), P("dt2", "tree", 220, Math.min(...ays) - aTree.y), P("dt3", "tree", 240, Math.max(...ays) - aTree.y),
     P("dt4", "tree", 160, Math.max(...ays) + 1 - aTree.y),
   );
+  // Довгі тайли з лінією сортування (2 точки): сортуються проти персонажа за висотою відрізка в x його ніг. Поряд — звичайні дерева,
+  // щоб порядок залежав від x персонажа і відносно сусідів теж (редактор переставляє довгі тайли щокадру).
+  raw.tiles.longWall1 = { ...wall, name: "longWall1", sortLine: { on: true, ax: 0.05, ay: 0.95, bx: 0.95, by: 0.45 } };
+  raw.tiles.longTree = { ...tree, name: "longTree", sortLine: { on: true, ax: 0, ay: 0.3, bx: 1, by: 0.95 } };
+  raw.tiles.stepWall = { ...wall, name: "stepWall", sortLine: { on: true, ax: 0.1, ay: 0.9, bx: 0.9, by: 0.5, step: true, sx: 0.5, sy: 0.8, sd: "l" } };
+  raw.tiles.stepTree = { ...tree, name: "stepTree", sortLine: { on: true, ax: 0.15, ay: 0.8, bx: 0.85, by: 0.95, step: true, sx: 0.4, sy: 0.7, sd: "r" } };
+  raw.placements.push(P("L5", "stepWall", 30, 120), P("L6", "stepTree", -50, 65, { flipX: true }), P("L7", "stepWall", 110, 20));
+  raw.placements.push(
+    P("L1", "longWall1", 0, 40), P("L2", "longWall1", -70, 100, { flipX: true }), P("L3", "longTree", 60, 80), P("L4", "longTree", -20, 0, { flipX: true }),
+    P("lt1", "tree", -20, 45), P("lt2", "tree", 30, 50), P("lt3", "tree", -80, 95), P("lt4", "tree", 90, 85), P("lt5", "tree", 0, 60), P("lt6", "tree", -40, 10),
+  );
   return raw;
 }
 
@@ -77,7 +91,7 @@ export function run(): void {
   const r = spawnSync(process.execPath, [path.resolve("scripts/build-map.mjs"), "export.json"], { cwd: dir, encoding: "utf8" });
   assert.equal(r.status, 0, "збірка карти: " + r.stderr + r.stdout);
   const map = JSON.parse(fs.readFileSync(path.join(dir, "public/assets/map.json"), "utf8")) as MapFile;
-  assert.equal(map.format, 10);
+  assert.equal(map.format, 12);
 
   // Еталон редактора
   const sizes: Record<string, { w: number; h: number }> = {};
@@ -90,9 +104,10 @@ export function run(): void {
   const refLine = (p: any) => {
     if (p === G.ACTOR) return "ACTOR";
     const d = G.drawParams(W, p); // кадр за animFrame (відчинені двері) або 0
+    const id = p.sortPart === undefined ? p.tileId : `${p.tileId}_p${p.sortPart}`; // частина розрізу = окрема картинка `<id>_p<k>`
     return d.transformed
-      ? `${p.tileId}|${d.sx},${d.sw}|pivot ${d.pcx},${d.pcy} flip ${d.flipX ? 1 : 0}${d.flipY ? 1 : 0} at ${-d.bw * d.pvx},${-d.bh * d.pvy}`
-      : `${p.tileId}|${d.sx},${d.sw}|${d.bx},${d.by}`;
+      ? `${id}|${d.sx},${d.sw}|pivot ${d.pcx},${d.pcy} flip ${d.flipX ? 1 : 0}${d.flipY ? 1 : 0} at ${-d.bw * d.pvx},${-d.bh * d.pvy}`
+      : `${id}|${d.sx},${d.sw}|${d.bx},${d.by}`;
   };
 
   // Гра
@@ -103,7 +118,7 @@ export function run(): void {
   let now = 1000;
   function gameFrame(actor: { x: number; y: number; level: number } | null): string[] {
     const log: string[] = [];
-    const v = actor ?? { x: 1e5, y: 1e5, level: -999 };
+    const v = actor; // без персонажа — глядача нема
     const actors = actor ? [{ ...actor, draw: () => log.push("ACTOR") }] : [];
     // Тричі по 0.3 с — прозорість будинку встигає дійти до цілі (FADE_PER_SEC = 5); перевіряємо останній кадр.
     for (let k = 0; k < 3; k++) { now += 300; log.length = 0; R.draw(fakeCtx(log), view, now, v, actors); }
@@ -169,5 +184,35 @@ export function run(): void {
   R.setDoors([]);
   W.placements = raw.placements;
   assert.deepEqual(gameFrame(null), G.drawOrder(W, raw.placements, null).map(refLine), "двері зачинили — порядок як у закритих");
+  // 6. Розріз на 2 частини: кожне розміщення з sortLine дало ДВІ картинки-частини зі своїми ключами сортування
+  const lineIds = ["longWall1", "longTree", "stepWall", "stepTree"];
+  const nLine = raw.placements.filter((p: { tileId: string }) => lineIds.includes(p.tileId)).length;
+  const parts = map.placements.filter((p) => typeof p[12] === "number");
+  assert.equal(parts.length, nLine * 2, "кожне розміщення з розрізом = 2 частини в карті");
+  assert.ok(lineIds.every((id) => map.tiles[`${id}_p0`] && map.tiles[`${id}_p1`]), "для кожного тайла з розрізом є обидві частини");
+  // Ключі частин: ліва за x точка — для лівої частини (як GameCore.linePartYs)
+  const L1 = raw.placements.find((p: { id: string }) => p.id === "L1");
+  const ys = S.linePartYs(raw.tiles.longWall1.sortLine, G.lineWorld(W, L1));
+  const pp = parts.filter((p) => p[0] === "longWall1_p0" || p[0] === "longWall1_p1");
+  assert.ok(pp.some((p) => p[0] === "longWall1_p0" && Math.abs(p[12]! - ys[0]!) < 1e-3) && pp.some((p) => p[0] === "longWall1_p1" && Math.abs(p[12]! - ys[1]!) < 1e-3), "ключі лівої/правої частини");
+
+  // «Без щілин»: ЧАСТИНИ — це та сама картинка піксель у піксель: кожен піксель оригіналу лежить рівно в одній частині з тими ж кольорами,
+  // а в іншій цей піксель повністю прозорий. Тому два drawImage в одну й ту саму точку дають рівно оригінал — без щілин і без накладань.
+  for (const id of lineIds) {
+    const orig = decodePng(Buffer.from(raw.tiles[id].dataURL.split(",")[1], "base64"))!;
+    const p0 = decodePng(fs.readFileSync(path.join(dir, `public/assets/tiles/${id}_p0.png`)))!, p1 = decodePng(fs.readFileSync(path.join(dir, `public/assets/tiles/${id}_p1.png`)))!;
+    assert.equal(p0.w, orig.w); assert.equal(p1.h, orig.h);
+    let n0 = 0, n1 = 0;
+    for (let i = 0; i < orig.w * orig.h; i++) {
+      const o = orig.bpp === 4 ? [orig.px[i * 4]!, orig.px[i * 4 + 1]!, orig.px[i * 4 + 2]!, orig.px[i * 4 + 3]!] : [orig.px[i * 2]!, orig.px[i * 2]!, orig.px[i * 2]!, orig.px[i * 2 + 1]!];
+      const a = [...p0.px.subarray(i * 4, i * 4 + 4)], b = [...p1.px.subarray(i * 4, i * 4 + 4)];
+      if (o[3] === 0) { assert.equal(a[3], 0); assert.equal(b[3], 0); continue; }
+      const inA = a[3]! > 0, inB = b[3]! > 0;
+      assert.ok(inA !== inB, `${id}: піксель ${i} має бути рівно в одній частині (щілина або накладання)`);
+      assert.deepEqual(inA ? a : b, o, `${id}: колір пікселя ${i} збігається з оригіналом`);
+      if (inA) n0++; else n1++;
+    }
+    assert.ok(n0 > 0 && n1 > 0, `${id}: обидві частини непорожні (${n0}/${n1})`);
+  }
   console.log(`parity: OK (${ref0.length} тайлів, ${checked} положень персонажа, ${behindCount} разів «за будинком», ${doorChecked} положень біля дверей)`);
 }
