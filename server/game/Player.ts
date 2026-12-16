@@ -27,6 +27,9 @@ export class Player {
   /** Коли прийшов останній input (для автоматичної зупинки, якщо зв'язок пропав). */
   inputAt = 0;
 
+  /** Коли розірвалось з'єднання (мс, Date.now()); null — гравець на зв'язку. Поки триває пауза (config.reconnectGraceMs), гравець стоїть у світі. */
+  disconnectedAt: number | null = null;
+
   constructor(
     public readonly id: number,
     public readonly nick: string,

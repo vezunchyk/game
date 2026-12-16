@@ -23,6 +23,7 @@ interface Client {
   nick: string | null;
   loggingIn: boolean;
   msgCount: number; // повідомлень за поточну секунду
+  alive: boolean; // чи був знак життя (повідомлення або pong) з минулої перевірки ping
   snap: SnapState; // що вже відправлено цьому клієнту (ніки, останній знімок)
 }
 
@@ -39,6 +40,22 @@ export class GameServer {
     setInterval(() => this.clients.forEach((c) => (c.msgCount = 0)), 1000);
     // Автозбереження позицій.
     setInterval(() => void this.saveAll(), config.autosaveMs);
+    // Перевірка, що клієнт живий: після зміни мережі (вайфай -> мобільний) сокет може «висіти» відкритим, хоча клієнта вже нема.
+    setInterval(() => this.pingAll(), config.pingIntervalMs);
+    // Гравець без зв'язку не повернувся за паузу — світ його прибрав, зберігаємо позицію.
+    this.world.onPlayerExpired = (p) => {
+      console.log(`[expire] ${p.nick} (id ${p.id}) не повернувся`);
+      void this.store.savePosition(p.nick, p.x, p.y).catch(console.error);
+    };
+  }
+
+  /** Раз на pingIntervalMs: хто не подав знаку життя за цей період — закриваємо; решті шлемо ping (браузер відповість pong сам). */
+  private pingAll(): void {
+    for (const c of this.clients) {
+      if (!c.alive) { c.ws.terminate(); continue; }
+      c.alive = false;
+      try { c.ws.ping(); } catch { /* сокет уже закривається */ }
+    }
   }
 
   listen(): void {
@@ -52,13 +69,15 @@ export class GameServer {
 
   // ---------- Підключення ---------------------------------------------------
   private onConnection(ws: WebSocket): void {
-    const client: Client = { ws, player: null, nick: null, loggingIn: false, msgCount: 0, snap: newSnapState() };
+    const client: Client = { ws, player: null, nick: null, loggingIn: false, msgCount: 0, alive: true, snap: newSnapState() };
     this.clients.add(client);
 
     // Якщо не залогінився вчасно — відключаємо.
     const loginTimer = setTimeout(() => { if (!client.player) ws.close(); }, config.loginTimeoutMs);
 
+    ws.on("pong", () => { client.alive = true; });
     ws.on("message", (data) => {
+      client.alive = true;
       if (++client.msgCount > config.maxMsgPerSecond) { this.fail(client, "rate_limit"); return; }
       let msg: ClientMsg;
       try { msg = JSON.parse(data.toString()); } catch { this.fail(client, "bad_message"); return; }
@@ -68,10 +87,15 @@ export class GameServer {
     ws.on("close", () => {
       clearTimeout(loginTimer);
       this.clients.delete(client);
-      if (client.player) {
-        void this.store.savePosition(client.player.nick, client.player.x, client.player.y).catch(console.error);
-        this.world.removePlayer(client.player.id);
-      }
+      const p = client.player;
+      client.player = null;
+      if (!p) return; // не встиг залогінитись, або сесію вже підхопило нове підключення
+      void this.store.savePosition(p.nick, p.x, p.y).catch(console.error);
+      if (config.reconnectGraceMs <= 0) { this.world.removePlayer(p.id); return; }
+      // Не прибираємо одразу: гравець стоїть у світі, поки не мине пауза; повернеться з токеном — продовжить з цього місця.
+      p.inputX = 0; p.inputY = 0;
+      p.disconnectedAt = Date.now();
+      console.log(`[leave] ${p.nick} (id ${p.id}) — лишається у світі ${Math.round(config.reconnectGraceMs / 1000)} с`);
     });
     ws.on("error", () => ws.close());
   }
@@ -107,14 +131,24 @@ export class GameServer {
       const auth = await authenticate(this.store, msg.nick, msg.token);
       if (!auth.ok) { client.loggingIn = false; return this.sendError(client, auth.code); }
 
-      // Один нік — одна сесія.
-      for (const c of this.clients) {
-        if (c.player && c.player.nick.toLowerCase() === auth.record.nick.toLowerCase()) {
-          client.loggingIn = false;
-          return this.sendError(client, "already_online");
-        }
-      }
       if (client.ws.readyState !== WebSocket.OPEN) return; // встиг відключитись
+
+      // Один нік — одна сесія. Токен уже перевірено (authenticate), тож це той самий гравець: або він у паузі після розриву,
+      // або старий сокет ще «висить» відкритим (зміна мережі). Підхоплюємо його гравця: той самий id і те саме місце.
+      // Старе підключення закриваємо (так само, як вхід з другого пристрою).
+      const existing = this.world.playerByNick(auth.record.nick);
+      if (existing) {
+        for (const c of this.clients) {
+          if (c.player === existing) { c.player = null; c.ws.terminate(); }
+        }
+        existing.disconnectedAt = null;
+        existing.inputX = 0; existing.inputY = 0;
+        client.player = existing;
+        this.send(client, { t: "welcome", id: existing.id, token: auth.token, tickRate: TICK_RATE });
+        this.send(client, this.world.doorsMessage());
+        console.log(`[rejoin] ${existing.nick} (id ${existing.id})`);
+        return;
+      }
       client.player = this.world.addPlayer(auth.record.nick, auth.record.x, auth.record.y);
       this.send(client, { t: "welcome", id: client.player.id, token: auth.token, tickRate: TICK_RATE });
       this.send(client, this.world.doorsMessage()); // які двері відчинені прямо зараз

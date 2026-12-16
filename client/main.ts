@@ -53,6 +53,25 @@ const input = new InputController(conn, joystick, keyboard);
 
 let myId = -1;
 let nickForToken = "";
+/** Сервер вже показав причину відмови на екрані входу — не затирати її загальним «з'єднання втрачено». */
+let loginError = false;
+
+// ---------- Зв'язок пропав: гра не закривається, зверху — напис, поки Connection відновлює з'єднання ----------
+const netBox = document.createElement("div");
+netBox.style.cssText = "position:fixed;left:50%;top:max(10px,env(safe-area-inset-top));transform:translateX(-50%);z-index:60;padding:6px 14px;border-radius:8px;background:rgba(150,30,20,.9);color:#fff;font:600 14px system-ui,sans-serif;display:none;pointer-events:none;text-align:center;white-space:nowrap";
+document.body.appendChild(netBox);
+let netTimer: ReturnType<typeof setInterval> | null = null;
+function showNetLost(): void {
+  const upd = () => { netBox.textContent = `Зв'язок втрачено — відновлюємо… ${Math.floor(conn.lostForMs / 1000)} с`; };
+  upd();
+  netBox.style.display = "block";
+  if (!netTimer) netTimer = setInterval(upd, 500);
+}
+function hideNetLost(): void {
+  netBox.style.display = "none";
+  if (netTimer) { clearInterval(netTimer); netTimer = null; }
+}
+conn.onState = (s) => (s === "lost" ? showNetLost() : hideNetLost());
 let debugCollisions: number[][][] = [];
 
 // ---------- Двері: кнопка-значок у куті екрана, зʼявляється лише поряд з дверима ----------
@@ -78,6 +97,7 @@ $("login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const nick = $<HTMLInputElement>("nick").value.trim();
   const status = $("login-status");
+  loginError = false;
   status.textContent = "Підключення...";
   nickForToken = nick;
   try {
@@ -98,6 +118,7 @@ conn.onMessage = (msg: ServerMsg) => {
     interp.clear(); // старі знімки попередньої сесії не потрібні
     startLoop();
   } else if (msg.t === "error") {
+    loginError = true;
     $("login-status").textContent = ERROR_TEXT[msg.code] ?? msg.code;
   } else if (msg.t === "snap") {
     interp.push(msg);
@@ -105,13 +126,15 @@ conn.onMessage = (msg: ServerMsg) => {
     map.setDoors(msg.open); // двері змінили кадр; кнопка оновиться в наступному кадрі
   }
 };
+// Остаточне закриття (Connection уже не перепідключається): сервер відмовив назавжди або вхід не вдався.
 conn.onClose = () => {
   stopLoop(); // інакше після повторного входу малювання запускалось би ще раз, і ще, і ще
   interp.clear();
   setDoorButton(null);
+  hideNetLost();
   $("login").style.display = "flex";
   $("joy-zone").style.display = "none";
-  if (!$("login-status").textContent?.includes("зайнятий")) $("login-status").textContent = "З'єднання втрачено. Увійдіть знову.";
+  if (!loginError) $("login-status").textContent = "З'єднання втрачено. Увійдіть знову.";
 };
 
 // ---------- Малювання ----------------------------------------------------------

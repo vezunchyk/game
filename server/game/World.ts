@@ -16,6 +16,8 @@ export class World {
   tick = 0;
   /** Викликається, коли змінився стан дверей (зберегти у файл і розіслати клієнтам). */
   onDoorsChanged: (() => void) | null = null;
+  /** Викликається, коли гравець без зв'язку не повернувся за config.reconnectGraceMs і прибраний зі світу (зберегти позицію). */
+  onPlayerExpired: ((player: Player) => void) | null = null;
 
   constructor(public readonly map: GameMap) {}
 
@@ -36,6 +38,13 @@ export class World {
 
   removePlayer(id: number): void {
     this.players.delete(id);
+  }
+
+  /** Гравець зі світу за ніком (без урахування регістру) — і той, що на зв'язку, і той, що в паузі після розриву. */
+  playerByNick(nick: string): Player | undefined {
+    const n = nick.toLowerCase();
+    for (const p of this.players.values()) if (p.nick.toLowerCase() === n) return p;
+    return undefined;
   }
 
   /** Спавн: з карти (якщо є вільна точка), інакше — спіраль навколо центру світу. */
@@ -120,6 +129,12 @@ export class World {
   update(now: number): void {
     this.tick++;
     for (const p of this.players.values()) {
+      // Без зв'язку довше за паузу — прибираємо (delete під час обходу Map безпечний).
+      if (p.disconnectedAt !== null && now - p.disconnectedAt >= config.reconnectGraceMs) {
+        this.players.delete(p.id);
+        this.onPlayerExpired?.(p);
+        continue;
+      }
       stepPlayer(p, this.map, now, config.inputTimeoutMs);
     }
   }

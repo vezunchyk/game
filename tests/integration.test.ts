@@ -25,7 +25,7 @@ const httpStatus = (path: string) => new Promise<number>((resolve, reject) => {
 });
 
 export async function run(): Promise<void> {
-  const srv = spawn("node", ["dist/server.js"], { env: { ...process.env, PORT: String(PORT) }, stdio: "pipe" });
+  const srv = spawn("node", ["dist/server.js"], { env: { ...process.env, PORT: String(PORT), RECONNECT_GRACE_MS: "2500" }, stdio: "pipe" });
   try {
     await sleep(800);
 
@@ -40,13 +40,10 @@ export async function run(): Promise<void> {
     assert.ok(welcome, "не отримали welcome");
     assert.ok(welcome.token.length >= 32);
 
-    // 2. Той самий нік без токена -> відмова; нік онлайн -> відмова навіть з токеном
+    // 2. Той самий нік без токена -> відмова (і нік онлайн, і в паузі). З токеном — див. п. 8 (підхоплення сесії).
     const thief = client("Alpha");
     await sleep(300);
     assert.equal(thief.msgs.find((m) => m.t === "error")?.code, "nick_taken");
-    const dup = client("Alpha", welcome.token);
-    await sleep(300);
-    assert.equal(dup.msgs.find((m) => m.t === "error")?.code, "already_online");
 
     // 3. Погана версія і поганий нік
     const bad = new WebSocket(`ws://localhost:${PORT}`); const badMsgs: any[] = [];
@@ -98,6 +95,45 @@ export async function run(): Promise<void> {
     await sleep(500);
     assert.equal(b.last().p.length, 2);
     assert.deepEqual(b.msgs.filter((m) => m.t === "snap").flatMap((m) => m.n ?? []).filter(([, nick]: [number, string]) => nick === "Alpha").length, 1);
+    // 8. Розрив зв'язку не викидає з гри: гравець лишається у світі (пауза), повертається з токеном на ТЕ САМЕ місце й з тим самим id
+    const c1 = client("Charlie");
+    await sleep(400);
+    const cw = c1.msgs.find((m) => m.t === "welcome");
+    assert.ok(cw, "Charlie не увійшов");
+    const t1 = Date.now();
+    while (Date.now() - t1 < 600) { c1.ws.send(JSON.stringify({ t: "input", dx: 1, dy: 0 })); await sleep(50); }
+    c1.ws.send(JSON.stringify({ t: "input", dx: 0, dy: 0 }));
+    await sleep(300);
+    const cPos = mePos(c1);
+    c1.ws.terminate(); // раптовий обрив: ні close-кадру, ні попередження
+    await sleep(700);
+    const seenByBravo = b.last().p.find((p: number[]) => p[0] === cw.id);
+    assert.ok(seenByBravo, "гравець без зв'язку зник одразу — пауза не діє");
+    assert.ok(Math.abs(seenByBravo[1] - cPos.x) < 2, "гравець у паузі зрушив з місця");
+    const c2 = client("Charlie", cw.token);
+    await sleep(500);
+    const cw2 = c2.msgs.find((m) => m.t === "welcome");
+    assert.ok(cw2, "не повернулись з токеном");
+    assert.equal(cw2.id, cw.id, "після повернення інший id — це вже не та сама сесія");
+    assert.ok(Math.abs(mePos(c2).x - cPos.x) < 2, "після повернення інше місце");
+
+    // 8б. Вхід з токеном, поки старий сокет ще відкритий (зміна мережі): старий закривається, сесія переходить до нового
+    let oldClosed = false;
+    c2.ws.on("close", () => { oldClosed = true; });
+    const c3 = client("Charlie", cw.token);
+    await sleep(500);
+    assert.equal(c3.msgs.find((m) => m.t === "welcome")?.id, cw.id);
+    assert.ok(oldClosed, "старе підключення не закрилось");
+    assert.equal(c3.msgs.find((m) => m.t === "error"), undefined);
+
+    // 8в. Не повернувся за паузу — зникає зі світу (тут пауза 2.5 с), а повернення пізніше — це звичайний вхід на збереженому місці
+    c3.ws.terminate();
+    await sleep(3400);
+    assert.equal(b.last().p.some((p: number[]) => p[0] === cw.id), false, "після паузи гравець лишився у світі");
+    const c4 = client("Charlie", cw.token);
+    await sleep(500);
+    assert.ok(c4.msgs.find((m) => m.t === "welcome"), "після паузи не пустило з токеном");
+    assert.ok(Math.abs(mePos(c4).x - cPos.x) < 6, "після паузи позицію не збережено");
     console.log("integration: OK");
   } finally {
     srv.kill();
