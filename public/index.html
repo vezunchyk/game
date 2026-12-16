@@ -18,11 +18,17 @@
   #login button { background: #5a6446; color: #fff; }
   #login-status { color: #d98c8c; min-height: 1.2em; text-align: center; font-size: 14px; }
 
-  /* Джойстик: ліва половина екрана ловить дотик, "плаваючий" */
-  #joy-zone { display: none; position: fixed; left: 0; bottom: 0; width: 55vw; height: 60vh; touch-action: none; }
-  .joy-base { position: absolute; left: 90px; bottom: 90px; width: 112px; height: 112px; margin: -56px 0 0 -56px;
-    border-radius: 50%; border: 2px solid rgba(184,199,154,.6); background: rgba(90,100,70,.25); opacity: .35; pointer-events: none; }
-  .joy-knob { position: absolute; left: 50%; top: 50%; width: 52px; height: 52px; margin: -26px 0 0 -26px;
+  /* Джойстик (як у PUBG): ПОСТІЙНЕ видиме коло в лівому нижньому куті. Натиснув на коло — тягнеш від його центру.
+     Натиснув деінде в зоні — коло на мить переїжджає під палець (плаваючий режим); відпустив — повертається на місце.
+     Розмір і відступи рахуються від меншої сторони екрана (vmin), тож однаково пасують і в горизонталі, і у вертикалі. */
+  :root { --joy: clamp(96px, 27vmin, 150px); --joy-pad-x: calc(max(env(safe-area-inset-left, 0px), 12px) + 7vmin);
+          --joy-pad-y: calc(max(env(safe-area-inset-bottom, 0px), 10px) + 6vmin); }
+  #joy-zone { display: none; position: fixed; left: 0; bottom: 0; width: 55vw; height: 65vh; touch-action: none; }
+  @media (orientation: landscape) { #joy-zone { width: 46vw; height: 78vh; } }
+  .joy-base { position: absolute; left: calc(var(--joy-pad-x) + var(--joy) / 2); top: calc(100% - var(--joy-pad-y) - var(--joy) / 2);
+    width: var(--joy); height: var(--joy); transform: translate(-50%, -50%); box-sizing: border-box;
+    border-radius: 50%; border: 2px solid rgba(184,199,154,.6); background: rgba(90,100,70,.25); opacity: .55; pointer-events: none; }
+  .joy-knob { position: absolute; left: 50%; top: 50%; width: 46%; height: 46%; margin: -23% 0 0 -23%;
     border-radius: 50%; background: rgba(184,199,154,.75); }
 
   /* Кнопка дверей: лише значок, у правому нижньому куті; видна тільки поряд з дверима */
@@ -30,6 +36,11 @@
     width: 68px; height: 68px; align-items: center; justify-content: center; border-radius: 50%; padding: 0;
     border: 2px solid rgba(184,199,154,.75); background: rgba(40,48,30,.62); touch-action: none; z-index: 40; }
   #door-btn:active { background: rgba(90,100,70,.85); }
+
+  /* Повернутись на весь екран (видна лише поза повним екраном, коли гравець уже в грі) */
+  #fs-btn { display: none; position: fixed; top: max(10px, env(safe-area-inset-top)); right: max(10px, env(safe-area-inset-right));
+    width: 44px; height: 44px; padding: 0; border-radius: 10px; z-index: 50; touch-action: none;
+    border: 2px solid rgba(184,199,154,.6); background: rgba(40,48,30,.62); color: #dfe8c8; font-size: 22px; line-height: 1; }
 </style>
 </head>
 <body>
@@ -40,6 +51,7 @@
 </div>
 
 <button id="door-btn" type="button" aria-label="Двері"></button>
+<button id="fs-btn" type="button" aria-label="На весь екран">&#x26F6;</button>
 
 <div id="login">
   <form id="login-form" autocomplete="off">

@@ -92,9 +92,37 @@ $("door-btn").addEventListener("pointerdown", (e) => {
   if (doorTarget) conn.send({ t: "door", id: doorTarget.id, open: !doorTarget.open });
 });
 
+// ---------- Повний екран і горизонталь -----------------------------------------
+/** Після входу просимо повний екран і горизонтальну орієнтацію. false — не чіпати орієнтацію (гра лишається вертикальною). */
+const LOCK_LANDSCAPE = true;
+const fsBtn = $("fs-btn");
+/**
+ * Повний екран (без адресного рядка) + блокування горизонталі. Браузер дозволяє це лише з жесту користувача,
+ * тому викликається прямо з натискання «Увійти» і з кнопки ⛶. На iPhone (Safari) повного екрана для сторінок нема — там нічого не станеться.
+ */
+async function goFullscreen(): Promise<void> {
+  const root = document.documentElement as HTMLElement & { webkitRequestFullscreen?: () => Promise<void> };
+  try {
+    if (!document.fullscreenElement) {
+      if (root.requestFullscreen) await root.requestFullscreen({ navigationUI: "hide" });
+      else if (root.webkitRequestFullscreen) await root.webkitRequestFullscreen();
+    }
+    const so = screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> };
+    if (LOCK_LANDSCAPE && so.lock) await so.lock("landscape"); // Chrome дозволяє лише у повному екрані
+  } catch { /* браузер відмовив: граємо як є */ }
+}
+/** Кнопка ⛶ видна, коли ми в грі, повний екран підтримується, але зараз вимкнений (наприклад, вийшов жестом «назад»). */
+function updateFsBtn(): void {
+  const inGame = $("login").style.display === "none";
+  fsBtn.style.display = inGame && document.fullscreenEnabled && !document.fullscreenElement ? "block" : "none";
+}
+document.addEventListener("fullscreenchange", updateFsBtn);
+fsBtn.addEventListener("pointerdown", (e) => { e.stopPropagation(); void goFullscreen(); });
+
 // ---------- Вхід -------------------------------------------------------------
 $("login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  void goFullscreen(); // одразу, поки жест ще «свіжий»; не чекаємо результату
   const nick = $<HTMLInputElement>("nick").value.trim();
   const status = $("login-status");
   loginError = false;
@@ -105,6 +133,7 @@ $("login-form").addEventListener("submit", async (e) => {
     if (debug) debugCollisions = await (await fetch("/assets/debug-collisions.json")).json();
     await conn.connect(nick, localStorage.getItem(`token:${nick.toLowerCase()}`) ?? undefined);
   } catch {
+    loginError = true; // не затирати цей напис загальним «з'єднання втрачено»
     status.textContent = "Не вдалося підключитися до сервера.";
   }
 });
@@ -115,6 +144,7 @@ conn.onMessage = (msg: ServerMsg) => {
     localStorage.setItem(`token:${nickForToken.toLowerCase()}`, msg.token);
     $("login").style.display = "none";
     $("joy-zone").style.display = "block";
+    updateFsBtn();
     interp.clear(); // старі знімки попередньої сесії не потрібні
     startLoop();
   } else if (msg.t === "error") {
@@ -134,6 +164,7 @@ conn.onClose = () => {
   hideNetLost();
   $("login").style.display = "flex";
   $("joy-zone").style.display = "none";
+  updateFsBtn();
   if (!loginError) $("login-status").textContent = "З'єднання втрачено. Увійдіть знову.";
 };
 
@@ -150,6 +181,20 @@ const SMOOTH_K = 3;
 function pickZoom(cssW: number): number {
   return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(cssW / WORLD_PX_ACROSS)));
 }
+/**
+ * Горизонталь: масштаб рахуємо від ВИСОТИ екрана (від ширини вийшло б надто близько: по висоті влізло б усього ~3 зрости персонажа).
+ * Скільки світових px має вміщатись по висоті. Менше — ближче, більше — далі.
+ */
+const WORLD_PX_TALL_LANDSCAPE = 280;
+/** Ручний масштаб для пробування: відкрий гру з ?z=4 (3 = далеко, 4, 6 = як було, 8, 9 = близько). Фізичних px на піксель світу. */
+const ZOOM_OVERRIDE = Number(new URLSearchParams(location.search).get("z")) || 0;
+/** Масштаб кадру у фізичних px на світовий px (до evenScale). */
+function pickScale(): number {
+  const dpr = window.devicePixelRatio || 1;
+  if (ZOOM_OVERRIDE > 0) return ZOOM_OVERRIDE;
+  if (window.innerWidth > window.innerHeight) return Math.max(2, Math.round((window.innerHeight * dpr) / WORLD_PX_TALL_LANDSCAPE));
+  return pickZoom(window.innerWidth) * dpr;
+}
 
 function resize(): void {
   const dpr = window.devicePixelRatio || 1;
@@ -162,9 +207,8 @@ resize();
 let layout: Layout | null = null;
 /** Розкладка кадру для поточного екрана; мала картинка перестворюється лише коли змінився розмір чи масштаб. */
 function currentLayout(): Layout {
-  const dpr = window.devicePixelRatio || 1;
   // Цілий масштаб у фізичних пікселях (при дробовому піксельна сітка "пливе"), підігнаний під дільник 2 або 3 для плавної камери.
-  const L = computeLayout(canvas.width, canvas.height, evenScale(pickZoom(window.innerWidth) * dpr), SMOOTH_K);
+  const L = computeLayout(canvas.width, canvas.height, evenScale(pickScale()), SMOOTH_K);
   if (!layout || layout.scale !== L.scale || layout.k !== L.k || layout.lowW !== L.lowW || layout.lowH !== L.lowH) {
     layout = L;
     low.width = L.lowW;
