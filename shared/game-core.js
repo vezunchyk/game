@@ -145,6 +145,7 @@
     return res < 0 ? S.CLS.STAND : res;
   }
   function placementClass(W, p){
+    if(p.shadowOn !== undefined) return p.shadowCls; // тінь на сусідньому обʼєкті: клас приймача
     if(p.shadowOf) return S.CLS.SHADOW;
     var c = S.classFromTag(p.tag);
     return c >= 0 ? c : tileClass(W, p.tileId);
@@ -155,6 +156,7 @@
   // ---------- порядок малювання ----------
   // Лінія сортування = Y точки прив'язки ПОКАЗАНОГО кадру (у кожного кадру своя прив'язка до ромба); clock — як у drawParams/frameIndex
   function sortY(W, p, clock){
+    if(p.shadowOn !== undefined) return p.shadowY; // одразу після приймача (його лінія +0.01)
     var t = W.tiles[p.tileId];
     var ga = t ? anchor(W, t, hasVariableFrames(t) ? frameAt(t, frameIndex(t, p, clock)) : undefined) : { x:0, y:0 };
     // Тайл з розрізом на 2 частини (2 точки сортування): для «цілого» розміщення — середина відрізка A-B (кожна частина окремо див. drawOrder)
@@ -307,28 +309,24 @@
   }
 
   // ---------- переходи між рівнями (колізії типу floorTransition) ----------
-  // ПАРНІ зони: зона має свій рівень (level) і рівень, куди веде (toLevel). Пара: зона «1 -> 2» і впритик до неї «2 -> 1».
-  // Поки персонаж у зоні СВОГО рівня — лишається на ньому. Вийшов з неї в парну зону (її level = toLevel попередньої,
-  // а її toLevel = його поточний рівень) — міняє рівень. Вийшов у нікуди — без змін.
+  // Зона має рівень (level) і «веде на» (toLevel). Щойно персонаж рівня зони заходить у неї — його рівень стає toLevel.
+  // Жодних пар і перевірок напрямку. Страховка від «пінг-понгу» на зонах, що накладаються: після переходу (st.zone = зона, що
+  // спрацювала; st.zoneFrom = попередній рівень) зона, яка веде ЗВІДКИ він щойно прийшов (toLevel = zoneFrom), мовчить,
+  // поки персонаж не вийде з УСІХ зон переходу. Далі по ланцюгу зон (1->2, 2->3) — вільно.
   function updateLevelByZones(W, st){
     var zs = W.collisions.filter(function(z){ return z.type === 'floorTransition' && z.toLevel != null; });
     if(!zs.length){ st.zone = null; return st; }
-    function own(){
-      for(var i = 0; i < zs.length; i++){ var z = zs[i]; if((z.level || 0) === st.level && shapeHas(z, st.x, st.y)) return z; }
-      return null;
+    if(st.zone){
+      var inside = false;
+      for(var k = 0; k < zs.length; k++) if(shapeHas(zs[k], st.x, st.y)){ inside = true; break; }
+      if(!inside) st.zone = null;
     }
-    var o = own();
-    if(o){ st.zone = o.id; return st; }
-    if(!st.zone) return st;
-    var prev = zs.find(function(z){ return z.id === st.zone; });
-    st.zone = null;
     for(var i = 0; i < zs.length; i++){
       var z = zs[i];
-      if(z.toLevel === st.level && (z.level || 0) !== st.level && (!prev || (z.level || 0) === prev.toLevel) && shapeHas(z, st.x, st.y)){
-        st.level = z.level || 0;
-        var o2 = own(); st.zone = o2 ? o2.id : null;
-        return st;
-      }
+      if((z.level || 0) !== st.level || z.toLevel === st.level || !shapeHas(z, st.x, st.y)) continue;
+      if(st.zone && z.toLevel === st.zoneFrom) continue;
+      st.zoneFrom = st.level; st.level = z.toLevel; st.zone = z.id;
+      return st;
     }
     return st;
   }

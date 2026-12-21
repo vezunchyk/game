@@ -11,6 +11,7 @@
 // Геометрія кадру — як GameCore.box / drawParams: лівий верхній кут = якір + зсув кадру, округлений Math.round.
 // ============================================================================
 import { SortRules } from "../../shared/rules.js";
+import { ShadowLayer } from "./ShadowLayer.js";
 
 /** Як швидко верх будинку зникає/з'являється (за секунду, 0..1). */
 const FADE_PER_SEC = 5;
@@ -39,8 +40,9 @@ interface TileInfo {
 }
 
 /** [tileId, ax, ay, flags(1=flipX, 2=flipY, 4=дах), level, cls, gf(поверх групи, дах=1000), building(0 = немає), door(0 = немає), af(фіксований кадр, -1 = немає),
- *  tb(позиція шару*1e6 + номер — рівність ключів), ays(лише двері: лінія сортування кожного кадру)] */
-export type Placement = [string, number, number, number, number, number, number, number, number, number, number?, (number[] | 0)?, (number | null)?];
+ *  tb(позиція шару*1e6 + номер — рівність ключів), ays(лише двері: лінія сортування кожного кадру), sortY, sop(лише тінь, прапорець 8: прозорість 0..1)]
+ *  flags: 1=flipX, 2=flipY, 4=дах, 8=тінь (малюється в шарі тіней: не темнішає, де накладається). */
+export type Placement = [string, number, number, number, number, number, number, number, number, number, number?, (number[] | 0)?, (number | null)?, number?];
 
 export interface BuildingInfo {
   name: string;
@@ -89,6 +91,8 @@ interface Item {
   af: number;
   /** Дах (прапорець 4). */
   roof: boolean;
+  /** Тінь (прапорець 8) і її прозорість: тіні підряд малюються в шарі ShadowLayer і не темнішають, де накладаються. */
+  shadow: boolean; sop: number;
   /** Рамка кадру 1 (для відсікання за екраном), з запасом на ширші кадри. */
   x0: number; y0: number; x1: number; y1: number;
 }
@@ -125,6 +129,9 @@ export class MapRenderer {
   /** Місце глядача в порядку малювання (індекс першого запису ПІСЛЯ нього). */
   private viewerSlot = 0;
   private viewerLevel = -999;
+
+  /** Шар тіней: тіні підряд не темнішають, де накладаються (як shFlushRun у редакторі). Тест може підставити свій (без браузера). */
+  constructor(private shadows: ShadowLayer = new ShadowLayer((w, h) => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; })) {}
 
   async load(): Promise<void> {
     const map = (await (await fetch("/assets/map.json", { cache: "no-store" })).json()) as MapFile;
@@ -178,7 +185,7 @@ export class MapRenderer {
       const sortY = typeof p[12] === "number" ? p[12] : p[2];
       return {
         img: imgs.get(p[0])!, t, ax: p[1], ay: sortY, ay0: p[2], tb: p[10] ?? idx, ays: Array.isArray(p[11]) ? p[11] : null,
-        flipX: (p[3] & 1) !== 0, flipY: (p[3] & 2) !== 0, roof: (p[3] & 4) !== 0,
+        flipX: (p[3] & 1) !== 0, flipY: (p[3] & 2) !== 0, roof: (p[3] & 4) !== 0, shadow: (p[3] & 8) !== 0, sop: p[13] ?? 0,
         level: p[4], cls: p[5], gf: p[6], building, door: p[8], af: p[9],
         x0: x0 - 1, y0: y0 - 1, x1: x1 + 1, y1: y1 + 1,
       };
@@ -262,8 +269,11 @@ export class MapRenderer {
     if (viewer) this.fade(viewer, now, order);
     for (let i = 0; i < order.length; i++) {
       const e = order[i]!;
+      // Шар тіней лягає на карту перед першим не-тінню (персонаж теж не тінь), як у редакторі.
+      if (this.shadows.size && (isActor(e) || !e.shadow)) this.shadows.flush(ctx);
       if (isActor(e)) e.draw(); else this.drawItem(ctx, e, v, now);
     }
+    this.shadows.flush(ctx);
   }
 
   /** ?debug: якорі (лінія сортування) і рівень кожного тайла в кадрі. */
@@ -360,6 +370,11 @@ export class MapRenderer {
     const h = it.t.h;
     // Лівий верхній кут — Math.round, як у редакторі (GameCore.drawParams).
     const bx = Math.round(it.ax + ox), by = Math.round(it.ay0 + oy);
+    // Тінь (без відзеркалення, не напівпрозора разом з будинком) — у спільний шар тіней, а не прямо на карту.
+    if (it.shadow && alpha === 1 && !it.flipX && !it.flipY) {
+      this.shadows.add({ img: it.img, sx, sw, sh: h, x: bx, y: by, op: it.sop });
+      return;
+    }
     if (alpha < 1) ctx.globalAlpha = alpha;
     if (it.flipX || it.flipY) {
       // Віддзеркалення навколо pivot (pcx = bx + ширина*pivotX), як у редакторі.

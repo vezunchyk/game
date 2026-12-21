@@ -10,6 +10,7 @@ import path from "node:path";
 import "../shared/sort.js";
 import "../shared/game-core.js";
 import { MapRenderer, type MapFile } from "../client/render/MapRenderer.js";
+import { ShadowLayer, type ShadowEntry } from "../client/render/ShadowLayer.js";
 import { decodePng } from "../scripts/lib/png.mjs";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -112,7 +113,14 @@ export function run(): void {
 
   // Гра
   const imgs = new Map(Object.keys(map.tiles).map((id) => [id, { id } as unknown as HTMLImageElement]));
-  const R = new MapRenderer();
+  // Шар тіней у тесті без браузера: кожну тінь записує в журнал кадру одразу, у порядку малювання (як звичайний тайл). Сам шар — tests/shadow.test.ts.
+  const shLog = { log: [] as string[] };
+  class LoggedShadows extends ShadowLayer {
+    constructor() { super(() => { throw new Error("тест паритету не малює шар тіней"); }); }
+    override add(e: ShadowEntry): void { shLog.log.push(`${e.img.id}|${e.sx},${e.sw}|${e.x},${e.y}`); }
+    override flush(): void { /* нічого: записано в add */ }
+  }
+  const R = new MapRenderer(new LoggedShadows());
   R.build(map, imgs);
   const view = { left: -1e6, top: -1e6, right: 1e6, bottom: 1e6 };
   let now = 1000;
@@ -120,6 +128,7 @@ export function run(): void {
     const log: string[] = [];
     const v = actor; // без персонажа — глядача нема
     const actors = actor ? [{ ...actor, draw: () => log.push("ACTOR") }] : [];
+    shLog.log = log;
     // Тричі по 0.3 с — прозорість будинку встигає дійти до цілі (FADE_PER_SEC = 5); перевіряємо останній кадр.
     for (let k = 0; k < 3; k++) { now += 300; log.length = 0; R.draw(fakeCtx(log), view, now, v, actors); }
     return log;

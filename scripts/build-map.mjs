@@ -168,6 +168,7 @@ for (const id of usedIds) {
   const info = classifyTile(t, folderById, cfg);
   const label = `${id} «${t.name ?? ""}» (${[...info.chain].reverse().join("/") || "без папки"})`;
   let kind = info.kind;
+  if (!kind && t.autoShadow) kind = cfg.defaultKind || "prop"; // тайли тіней і накладок тіней папки не мають — це нормально
   if (!kind) {
     const msg = `тайл ${label} використаний на карті, але його папки немає в map-src/folder-kinds.json`;
     if (cfg.strictKinds || process.env.STRICT_KINDS === "1") errors.push(msg);
@@ -199,9 +200,9 @@ for (const id of usedIds) {
 }
 
 // --- 2. Розміщення -------------------------------------------------------------
-// Клієнту: [tileId, ax, ay, flags, level, cls, gf, building, door, af, tb, ays, sortY] — у ПОРЯДКУ МАЛЮВАННЯ (знизу вгору).
+// Клієнту: [tileId, ax, ay, flags, level, cls, gf, building, door, af, tb, ays, sortY, sop] — у ПОРЯДКУ МАЛЮВАННЯ (знизу вгору).
 //   ax, ay   — якір (точка прив'язки тайла на карті; ay — лінія сортування, окрім частин розрізу — див. sortY)
-//   flags    — 1: flipX, 2: flipY, 4: дах
+//   flags    — 1: flipX, 2: flipY, 4: дах, 8: тінь (shadowOf без shadowOn): тіні підряд малюються в окремий шар і не темнішають, де накладаються
 //   level    — рівень шару; cls — клас з тега (SortRules.CLS)
 //   gf       — поверх групи (1..15, дах = 1000) — лише для ховання верхніх поверхів, коли гравець у будинку
 //   building — номер будинку (група з редактора, 1..), 0 = без групи
@@ -209,7 +210,9 @@ for (const id of usedIds) {
 //   af       — фіксований кадр (p.animFrame), -1 = немає
 //   tb       — позиція шару*1e6 + номер: розв'язує рівність (рівень, клас, y) — потрібне, коли двері міняють свою лінію сортування
 //   ays      — лише двері: [лінія сортування закритих, відчинених]; інакше 0
-//   sortY    — лише частини розрізу (sortLine): ключ сортування цієї частини (ay лишається якорем для малювання); інакше null. tileId частини = `<id>_p0` / `<id>_p1`
+//   sortY    — ключ сортування, коли він не збігається з якорем: частина розрізу (sortLine; tileId частини = `<id>_p0` / `<id>_p1`)
+//              або накладка тіні на сусідньому обʼєкті (shadowOn: одразу після приймача, shadowY); інакше null (ay лишається якорем для малювання)
+//   sop      — лише тінь (прапорець 8): прозорість тіні 0..1 (shadowCfg.opacity); тіні в шарі малюються від світлішої до темнішої, тож темніша перемагає
 const seenBase = new Set(); // оригінальні розміщення, для яких вже пораховано одноразові речі (будинки, двері, автоколізії)
 const missingTiles = new Map();
 const seenPlacement = new Set();
@@ -299,7 +302,9 @@ for (const p of ordered) {
     }
   }
 
-  const flags = (p.flipX ? 1 : 0) | (p.flipY ? 2 : 0) | (p.isRoof ? 4 : 0);
+  const isShadow = p.shadowOf !== undefined && p.shadowOn === undefined; // накладки shadowOn малюються як звичайні розміщення
+  const flags = (p.flipX ? 1 : 0) | (p.flipY ? 2 : 0) | (p.isRoof ? 4 : 0) | (isShadow ? 8 : 0);
+  const sop = isShadow ? Math.round(Math.max(0, Math.min(1, Number(p.shadowCfg?.opacity) || 0)) * 1000) / 1000 : 0;
   const af = p.animFrame != null && Number.isFinite(Number(p.animFrame)) ? Number(p.animFrame) | 0 : -1;
   // tb — рівність ключів сортування (позиція шару, потім номер): те саме, що li/n у shared/sort.js, в одному числі.
   // ays — лише двері: лінія сортування КОЖНОГО кадру (у кожного кадру своя прив'язка; редактор сортує за показаним кадром).
@@ -308,8 +313,9 @@ for (const p of ordered) {
   // Частина розрізу: своя картинка (`<id>_p<k>`) і свій фіксований ключ сортування (висота лівої/правої точки, як GameCore.drawOrder). Порожню частину не малюємо.
   const partId = part === undefined ? p.tileId : `${p.tileId}_p${part}`;
   if (!tiles[partId]) continue;
-  const sortY = part === undefined ? null : Math.round(S.linePartYs(t.sortLine, G.lineWorld(W, base))[part] * 1000) / 1000;
-  placements.push([partId, ax, ay, flags, level, cls, gf, bIdx, doorIdx, af, tb, ays, sortY]);
+  const sortY = part !== undefined ? Math.round(S.linePartYs(t.sortLine, G.lineWorld(W, base))[part] * 1000) / 1000
+    : (p.shadowOn !== undefined && Number.isFinite(p.shadowY) ? Math.round(p.shadowY * 1000) / 1000 : null);
+  placements.push(isShadow ? [partId, ax, ay, flags, level, cls, gf, bIdx, doorIdx, af, tb, ays, sortY, sop] : [partId, ax, ay, flags, level, cls, gf, bIdx, doorIdx, af, tb, ays, sortY]);
   minX = Math.min(minX, box.x0); minY = Math.min(minY, box.y0);
   maxX = Math.max(maxX, box.x1); maxY = Math.max(maxY, box.y1);
 }
@@ -350,10 +356,10 @@ for (const c of raw.collisions || []) {
   }
   if (dup) console.log(`Прибрано однакових колізій: ${dup}`);
 }
-// Переходи між рівнями — як у редакторі: ПАРНІ зони floorTransition (level -> toLevel). Правило зміни рівня — на сервері.
+// Переходи між рівнями — як у редакторі: зона floorTransition (level -> toLevel); гравець рівня зони заходить у неї — рівень стає toLevel. Без пар. Правило — на сервері (Movement.updateLevel).
 const transitions = [];
 for (const c of raw.collisions || []) {
-  if (c.type === "trigger" && Number.isFinite(c.floor)) { warnings.push(`колізія ${c.id}: тригер з полем floor як перехід більше не підтримується — зроби пару зон floorTransition`); continue; }
+  if (c.type === "trigger" && Number.isFinite(c.floor)) { warnings.push(`колізія ${c.id}: тригер з полем floor як перехід більше не підтримується — зроби зону floorTransition`); continue; }
   if (c.type !== "floorTransition") continue;
   if (!Number.isFinite(c.toLevel)) { warnings.push(`перехід ${c.id}: нема toLevel — пропущено`); continue; }
   const pts = shapePts(c);
@@ -378,7 +384,7 @@ const collLevels = [...new Set(collisions.map((c) => c.level))].filter(noTiles);
 if (collLevels.length) warnings.push(`колізії на рівнях без жодного тайла: ${collLevels.join(", ")}`);
 for (const d of doors) if (noTiles(d.level)) warnings.push(`двері ${d.id} на рівні ${d.level}, де нема тайлів`);
 for (const tr of transitions) {
-  if (!transitions.some((o) => o !== tr && o.level === tr.toLevel && o.toLevel === tr.level)) warnings.push(`перехід ${tr.id} (${tr.level}→${tr.toLevel}) не має парної зони (${tr.toLevel}→${tr.level}) — рівень не зміниться`);
+  if (tr.toLevel === tr.level) warnings.push(`перехід ${tr.id}: веде на той самий рівень (${tr.level}) — нічого не робить`);
 }
 if (!spawns.length) warnings.push(`у карті нема точок спавну — гравець з'явиться біля центру світу на рівні ${SPAWN_LEVEL}`);
 

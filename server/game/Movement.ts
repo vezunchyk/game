@@ -86,27 +86,23 @@ export function stepPlayer(player: Player, map: GameMap, now: number, inputTimeo
 
 /**
  * Перехід між рівнями — ТЕ САМЕ правило, що «Перегляд» редактора (GameCore.updateLevelByZones у shared/game-core.js):
- * зони йдуть парами «A: level -> toLevel» і впритик «B: toLevel -> level».
- *  - поки ноги в зоні СВОГО рівня — рівень не міняється (запам'ятовуємо цю зону);
- *  - вийшов з неї в парну зону (її level = toLevel попередньої, її toLevel = мій рівень) — беру рівень цієї зони;
- *  - вийшов у нікуди — рівень без змін.
- * Ті самі формули, що в редакторі; повертає true, якщо рівень змінився.
+ * зона має рівень (level) і «веде на» (toLevel). Щойно гравець рівня зони заходить у неї — його рівень стає toLevel.
+ * Жодних пар і перевірок напрямку: одна зона «1 -> 2» працює сама; для сходів униз потрібна друга зона «2 -> 1».
+ * Страховка від «пінг-понгу» на зонах, що накладаються: після переходу (zone = зона, що спрацювала; zoneFrom = попередній рівень)
+ * зона, яка веде ЗВІДКИ він щойно прийшов (toLevel = zoneFrom), мовчить, поки він не вийде з УСІХ зон переходу.
+ * Далі по ланцюгу зон (1 -> 2, 2 -> 3), навіть накладених, проходиться вільно. Повертає true, якщо рівень змінився.
  */
 export function updateLevel(player: Player, map: GameMap): boolean {
   const zs = map.transitions;
   if (!zs.length) { player.zone = null; return false; }
-  const own = () => zs.find((z) => z.level === player.level && pointInPoly(player.x, player.y, z)) ?? null;
-  const o = own();
-  if (o) { player.zone = o.id; return false; }
-  if (!player.zone) return false;
-  const prev = zs.find((z) => z.id === player.zone);
-  player.zone = null;
+  if (player.zone && !zs.some((z) => pointInPoly(player.x, player.y, z))) player.zone = null; // вийшов з усіх зон — страховка знята
   for (const z of zs) {
-    if (z.toLevel === player.level && z.level !== player.level && (!prev || z.level === prev.toLevel) && pointInPoly(player.x, player.y, z)) {
-      player.level = z.level;
-      player.zone = own()?.id ?? null;
-      return true;
-    }
+    if (z.level !== player.level || z.toLevel === player.level || !pointInPoly(player.x, player.y, z)) continue;
+    if (player.zone && z.toLevel === player.zoneFrom) continue;
+    player.zoneFrom = player.level;
+    player.level = z.toLevel;
+    player.zone = z.id;
+    return true;
   }
   return false;
 }

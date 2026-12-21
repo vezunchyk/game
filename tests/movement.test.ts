@@ -68,31 +68,51 @@ export function run(): void {
   assert.equal(dirFromVector(1, 0), 2); // E
   assert.equal(dirFromVector(0, -1), 4); // N
   assert.equal(dirFromVector(-1, 0), 6); // W
-  // 9. Переходи між рівнями — як у редакторі: пара зон «1 -> 2» (A) і впритик «2 -> 1» (B).
+  // 9. Переходи між рівнями — нове правило редактора: зона «level -> toLevel», рівень міняється при ВХОДІ в зону, пар не треба.
   //    Шлях гравця проганяємо і через сервер (updateLevel), і через GameCore редактора — рівні мають збігатися на кожному кроці.
-  const zA: Transition = { ...rect(1, -20, -40, 20, 0), id: "A", toLevel: 2 };
-  const zB: Transition = { ...rect(2, -20, -80, 20, -40), id: "B", toLevel: 1 };
-  const zMap: GameMap = { ...openMap, transitions: [zA, zB] };
-  const W = G.makeWorld({ layers: [], tiles: {}, placements: [], collisions: [
-    { id: "A", shape: "poly", type: "floorTransition", level: 1, toLevel: 2, pts: [{ x: -20, y: -40 }, { x: 20, y: -40 }, { x: 20, y: 0 }, { x: -20, y: 0 }] },
-    { id: "B", shape: "poly", type: "floorTransition", level: 2, toLevel: 1, pts: [{ x: -20, y: -80 }, { x: 20, y: -80 }, { x: 20, y: -40 }, { x: -20, y: -40 }] },
-  ] }, {});
-  const path: [number, number][] = [];
-  for (let y = 20; y >= -120; y -= 3) path.push([0, y]);          // вгору крізь обидві зони
-  for (let y = -120; y <= 20; y += 3) path.push([0, y]);          // і назад униз
-  for (let y = -10; y >= -60; y -= 3) path.push([30 + 0 * y, y]); // збоку, поза зонами
-  for (let x = 30; x >= 0; x -= 3) path.push([x, -60]);           // зайти в B збоку
-  for (let y = -60; y <= 20; y += 3) path.push([0, y]);
-  const srv = new Player(8, "t", 0, 20);
-  const ed = { x: 0, y: 20, level: 1, zone: null as string | null };
-  const levels: number[] = [];
-  for (const [x, y] of path) {
-    srv.x = x; srv.y = y; updateLevel(srv, zMap);
-    ed.x = x; ed.y = y; G.updateLevelByZones(W, ed);
-    assert.equal(srv.level, ed.level, `рівень у точці ${x},${y}: сервер ${srv.level}, редактор ${ed.level}`);
-    levels.push(srv.level);
-  }
-  assert.ok(levels.includes(2) && levels[levels.length - 1] === 1, "піднявся на рівень 2 і спустився на 1");
+  type Z = { id: string; level: number; toLevel: number; box: [number, number, number, number] };
+  const runZones = (zones: Z[], path: [number, number][], startLevel = 1): number[] => {
+    const srvMap: GameMap = { ...openMap, transitions: zones.map((z) => ({ ...rect(z.level, ...z.box), id: z.id, toLevel: z.toLevel })) };
+    const W = G.makeWorld({ layers: [], tiles: {}, placements: [], collisions: zones.map((z) => ({
+      id: z.id, shape: "poly", type: "floorTransition", level: z.level, toLevel: z.toLevel,
+      pts: [{ x: z.box[0], y: z.box[1] }, { x: z.box[2], y: z.box[1] }, { x: z.box[2], y: z.box[3] }, { x: z.box[0], y: z.box[3] }],
+    })) }, {});
+    const srv = new Player(8, "t", path[0]![0], path[0]![1]);
+    srv.level = startLevel;
+    const ed = { x: srv.x, y: srv.y, level: startLevel, zone: null as string | null, zoneFrom: 0 };
+    const levels: number[] = [];
+    for (const [x, y] of path) {
+      srv.x = x; srv.y = y; updateLevel(srv, srvMap);
+      ed.x = x; ed.y = y; G.updateLevelByZones(W, ed);
+      assert.equal(srv.level, ed.level, `рівень у точці ${x},${y}: сервер ${srv.level}, редактор ${ed.level}`);
+      levels.push(srv.level);
+    }
+    return levels;
+  };
+  const up = (x: number, y0: number, y1: number): [number, number][] => { const o: [number, number][] = []; for (let y = y0; y >= y1; y -= 3) o.push([x, y]); return o; };
+  const down = (x: number, y0: number, y1: number): [number, number][] => { const o: [number, number][] = []; for (let y = y0; y <= y1; y += 3) o.push([x, y]); return o; };
+  // а) Одна зона «1 -> 2» без пари: піднявся при вході, і лишився на 2 (виходячи з зони, рівень не повертається).
+  const single: Z[] = [{ id: "A", level: 1, toLevel: 2, box: [-20, -40, 20, 0] }];
+  const l1 = runZones(single, [...up(0, 20, -60), ...down(0, -60, 20)]);
+  assert.equal(l1[0], 1); assert.equal(l1[l1.length - 1], 2, "одна зона без пари має підняти й лишити на 2");
+  assert.equal(runZones(single, down(0, -60, 20), 2).every((l) => l === 2), true, "гравець рівня 2 зону «1 -> 2» ігнорує");
+  // б) Старі пари («1 -> 2» і впритик «2 -> 1») працюють без «гойдання»: вгору, назад униз, збоку.
+  const pair: Z[] = [{ id: "A", level: 1, toLevel: 2, box: [-20, -40, 20, 0] }, { id: "B", level: 2, toLevel: 1, box: [-20, -80, 20, -40] }];
+  const lp = runZones(pair, [...up(0, 20, -120), ...down(0, -120, 20), ...up(30, -10, -60), ...down(0, -60, 20)]);
+  assert.ok(lp.includes(2) && lp.includes(1));
+  // в) Ланцюг накладених зон 1 -> 2 -> 3 проходиться вільно; назад — окремі зони 3 -> 2, 2 -> 1 (не пінг-понг).
+  const chain: Z[] = [
+    { id: "C12", level: 1, toLevel: 2, box: [-20, -40, 20, 0] }, { id: "C23", level: 2, toLevel: 3, box: [-20, -60, 20, -20] },
+    { id: "D32", level: 3, toLevel: 2, box: [60, -60, 100, -20] }, { id: "D21", level: 2, toLevel: 1, box: [60, -40, 100, 0] },
+  ];
+  const lc = runZones(chain, [...up(0, 20, -80), ...down(-30, -80, 20), ...[[40, 10], [80, 10], [80, -10], [80, -30], [80, -50], [80, -70], [80, -30], [80, 10]] as [number, number][]]);
+  assert.ok(lc.includes(3), "ланцюг 1 -> 2 -> 3 має дійти до рівня 3");
+  // г) Зони, що ПОВНІСТЮ накладаються і ведуть одна в одну («1 -> 2» і «2 -> 1»): без пінг-понгу, поки не вийшов з обох.
+  const same: Z[] = [{ id: "X", level: 1, toLevel: 2, box: [-20, -40, 20, 0] }, { id: "Y", level: 2, toLevel: 1, box: [-20, -40, 20, 0] }];
+  const ls = runZones(same, [...up(0, 20, -20), [0, -21], [0, -22], [0, -23], [0, -24], ...down(0, -24, 20)]);
+  const entered = ls.findIndex((l) => l === 2);
+  assert.ok(entered >= 0, "увійшов у X — рівень 2");
+  assert.ok(ls.slice(entered).slice(0, 8).every((l) => l === 2), "на накладених зонах рівень не гойдається туди-сюди");
   // 11. Застряг ВСЕРЕДИНІ колізії — його виштовхує на вільне місце (раніше назавжди застрягав)
   const blob = rect(1, -30, -30, 30, 30);
   const blobMap: GameMap = { ...openMap, collisions: [blob], byLevel: new Map([[1, [blob]]]) };

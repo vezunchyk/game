@@ -20,8 +20,8 @@ export interface Poly {
 }
 
 /**
- * Зона переходу між рівнями (floorTransition з редактора), як у «Перегляді»: зони йдуть ПАРАМИ —
- * «level -> toLevel» і впритик до неї «toLevel -> level». Правило зміни рівня — Movement.updateLevel.
+ * Зона переходу між рівнями (floorTransition з редактора), як у «Перегляді»: зона має рівень (level) і «веде на» (toLevel);
+ * щойно гравець цього рівня заходить у неї, його рівень стає toLevel. Пар не треба. Правило — Movement.updateLevel.
  */
 export interface Transition extends Poly {
   id: string;

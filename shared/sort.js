@@ -121,10 +121,50 @@
     return e.c ? e.c[k] : (k === 0 ? img : null);
   }
 
+
+  // ---- Рівень тіні = рівень ПОВЕРХНІ, на яку вона падає ------------------------------------------
+  // Тінь не мусить лежати на шарі того, хто її кидає: вона належить підлозі під нею. Тоді тінь вулиці (рівень 0) завжди
+  // під персонажем на вулиці, навіть якщо будинок чи дерево стоять на вищому рівні, а в кімнату (вищий рівень) вона не заходить.
+  // floors: [{ cx, cy, hw, hh, level }] — ромби розміщень класу ПІДЛОГА (центр, піврозміри, рівень їхнього шару).
+  var FLOOR_CELL = 128;
+  function floorKey(cx, cy){ return (cx + 32768) * 65536 + (cy + 32768); }
+  function floorIndex(floors){
+    var cells = new Map();
+    floors.forEach(function(f){
+      var x0 = Math.floor((f.cx - f.hw) / FLOOR_CELL), x1 = Math.floor((f.cx + f.hw) / FLOOR_CELL);
+      var y0 = Math.floor((f.cy - f.hh) / FLOOR_CELL), y1 = Math.floor((f.cy + f.hh) / FLOOR_CELL);
+      for(var x = x0; x <= x1; x++) for(var y = y0; y <= y1; y++){
+        var k = floorKey(x, y), a = cells.get(k);
+        if(a) a.push(f); else cells.set(k, [f]);
+      }
+    });
+    return { cells: cells, n: floors.length };
+  }
+  // Найвищий рівень підлоги ≤ maxLevel під точкою (x, y); null — підлоги там немає (тоді лишається рівень шару об'єкта).
+  // Підлоги ВИЩЕ за об'єкт не враховуються: тінь не падає вгору (на верхній поверх чи дах над об'єктом).
+  // skip(f) — необовʼязково: підлога, яку не враховувати (наприклад, підлога групи, якій належить сама тінь).
+  function surfaceLevelAt(idx, x, y, maxLevel, skip){
+    if(!idx || !idx.n) return null;
+    var a = idx.cells.get(floorKey(Math.floor(x / FLOOR_CELL), Math.floor(y / FLOOR_CELL)));
+    if(!a) return null;
+    var best = null, skipped = false;
+    for(var i = 0; i < a.length; i++){
+      var f = a[i];
+      if(f.level > maxLevel) continue;
+      var inside = Math.abs(x - f.cx) / f.hw + Math.abs(y - f.cy) / f.hh <= 1;
+      if(skip && skip(f)){ if(inside) skipped = true; continue; }
+      if(best !== null && f.level <= best) continue;
+      if(inside) best = f.level;
+    }
+    // Точка лежить лише на пропущеній (своїй) підлозі й іншої поверхні немає: тінь іде на рівень землі (0), під цю підлогу.
+    return (best === null && skipped) ? 0 : best;
+  }
+
   var api = { CLS: CLS, classFromTag: classFromTag, layerLevel: layerLevel, compare: compare, sortItems: sortItems,
               lineNum: lineNum, lineActive: lineActive, lineStepped: lineStepped, linePartOf: linePartOf, lineCutPath: lineCutPath,
               linePointWorld: linePointWorld, lineWorld: lineWorld, lineMidY: lineMidY, linePartYs: linePartYs,
-              partWrap: partWrap, partImage: partImage };
+              partWrap: partWrap, partImage: partImage,
+              floorIndex: floorIndex, surfaceLevelAt: surfaceLevelAt };
   if(typeof module !== 'undefined' && module.exports) module.exports = api;
   root.SortRules = api;
 })(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this));
